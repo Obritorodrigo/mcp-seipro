@@ -282,6 +282,9 @@ mcp = FastMCP(
         "Se um endpoint falhar com erro inesperado (404, método não encontrado), "
         "use sei_versao para verificar a versão e informe ao usuário qual versão "
         "do SEI/mod-wssei é necessária. Pergunte a versão do SEI ao usuário caso precise. "
+        "ARQUIVOS ANEXADOS NA CONVERSA (ex.: PDFs para incluir num processo): "
+        "sei_preparar_envio devolve um link de uso único; os arquivos vão por ele (comando_upload "
+        "do ambiente de código ou o usuário escolhe no navegador), sem base64 na conversa. "
         "sei_admin_bloquear / sei_admin_desbloquear (só administradores): chame primeiro sem "
         "confirmar, mostre a prévia ao usuário e só repita com confirmar=true depois da "
         "confirmação explícita dele."
@@ -3722,6 +3725,69 @@ async def sei_criar_documento_externo(
 
 
 @mcp.tool()
+async def sei_preparar_envio(
+    processo: str,
+    id_serie: str,
+    descricao: str = "",
+    nivel_acesso: str = "0",
+    data_elaboracao: str = "",
+    ctx: Context = None,
+) -> str:
+    """Prepara um LINK DE ENVIO para incluir arquivos (ex.: os PDFs que o usuário anexou na
+    conversa) como documentos externos num processo — sem passar o conteúdo pela conversa.
+
+    - processo: protocolo formatado ou IdProcedimento (o processo precisa existir; crie antes
+      com sei_criar_processo se for o caso)
+    - id_serie: tipo do documento externo (use sei_pesquisar_tipos_documento, ex.: "Anexo")
+    - descricao: descrição; com vários arquivos, cada documento recebe "descrição - nome do arquivo"
+    - nivel_acesso: 0=público (padrão), 1=restrito, 2=sigiloso
+    - data_elaboracao: dd/mm/aaaa (padrão: hoje)
+
+    Devolve `link` (vale UMA vez, por `validade_minutos`) e dois jeitos de usar:
+    1. `comando_upload`: um POST multipart com um campo `arquivo` por arquivo. Serve quando os
+       arquivos estão num ambiente de execução de código com acesso à internet (ex.: os anexos
+       da conversa no ambiente de código do Claude, em /mnt/user-data/uploads). A resposta é um
+       JSON com o número SEI de cada documento criado.
+    2. Sem esse ambiente (ou sem acesso a este domínio), entregar o `link` ao usuário: ele abre
+       no navegador e escolhe os arquivos.
+    Cada arquivo vira um documento externo com o login de quem pediu o link. Depois do envio,
+    os números SEI servem para citar os documentos num despacho (sei_gerar_referencia).
+    """
+    try:
+        if not _http_mode:
+            return _error(
+                "O link de envio só existe no conector online. Localmente, use "
+                "sei_criar_documento_externo com arquivo_path."
+            )
+        client = _get_client(ctx)
+        sid, creds = _credenciais_sessao()
+        if str(nivel_acesso) not in ("0", "1", "2"):
+            return _error("nivel_acesso deve ser 0 (público), 1 (restrito) ou 2 (sigiloso).")
+        id_proc = await _resolver_processo(client, processo)
+        from mcp_seipro import envios
+
+        ident, expira = envios.criar({
+            "sid": sid, "sei": creds, "processo": processo, "id_procedimento": id_proc,
+            "id_serie": str(id_serie), "descricao": descricao, "nivel_acesso": str(nivel_acesso),
+            "data_elaboracao": data_elaboracao,
+            "id_unidade": getattr(client, "_unidade_escolhida", None),
+        })
+        base = os.environ.get("BASE_URL", f"http://localhost:{_http_port}").rstrip("/")
+        link = f"{base}/enviar/{ident}"
+        return _json({
+            "link": link,
+            "processo": processo,
+            "validade_minutos": envios.minutos_validade(),
+            "uso": "uma vez (um envio, com até %d arquivos)" % envios.MAX_ARQUIVOS,
+            "comando_upload": f'curl -sS -H "Accept: application/json" '
+                              f'-F "arquivo=@/caminho/arquivo1.pdf" -F "arquivo=@/caminho/arquivo2.pdf" {link}',
+            "sem_ambiente_de_codigo": "Entregue o link ao usuário para ele escolher os arquivos no navegador.",
+        })
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool()
 async def sei_assinar_bloco(
     id_bloco: str,
     cargo: str = "",
@@ -6398,6 +6464,7 @@ _ANNOT_VERBOS_IDEMPOTENTES = {"alterar", "editar"}  # reaplicar o mesmo conteúd
 
 # Título legível de cada tool (campo `title` do MCP, exigido pelo diretório).
 _TITULOS_TOOLS = {
+    "sei_preparar_envio": "Preparar link para enviar arquivos ao processo",
     "sei_admin_bloqueios": "Administração: lista de bloqueio de usuários",
     "sei_admin_bloquear": "Administração: bloquear usuário",
     "sei_admin_desbloquear": "Administração: desbloquear usuário",
@@ -6782,6 +6849,15 @@ def main():
             return JSONResponse(await _pagina_status(), headers={"Cache-Control": "no-store"})
 
         app.routes.insert(5, Route("/status", status_page, methods=["GET"]))
+
+        from mcp_seipro import envios as _envios
+
+        async def _receber_envio(request):
+            return await _envios.receber(
+                request, lambda creds: SEIClient(**creds, permitir_arquivo_local=False))
+
+        app.routes.insert(6, Route("/enviar/{ident}", _envios.pagina, methods=["GET"]))
+        app.routes.insert(7, Route("/enviar/{ident}", _receber_envio, methods=["POST"]))
 
         config = uvicorn.Config(
             app,
