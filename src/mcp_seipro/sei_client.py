@@ -1,6 +1,8 @@
 """Cliente REST genérico para o mod-wssei v2 do SEI."""
 
+import asyncio
 import base64
+import html
 import json
 import logging
 import os
@@ -38,6 +40,10 @@ class SEIAcessoNegado(Exception):
         self.origem = "sei"
 
 
+# base_url -> (instante, {id_unidade: {sigla, nome}}) — ver SEIClient._dados_unidade
+_UNIDADES_SISTEMA: dict[str, tuple[float, dict]] = {}
+
+
 class SEIClient:
     """Cliente REST assíncrono para qualquer instância do SEI com mod-wssei v2."""
 
@@ -48,7 +54,31 @@ class SEIClient:
         self._orgao = kwargs.get("sei_orgao", os.environ.get("SEI_ORGAO", "0"))
         self._contexto = kwargs.get("sei_contexto", os.environ.get("SEI_CONTEXTO", ""))
         self._token: Optional[str] = None
+        self._auth_lock = asyncio.Lock()
         self._unidade_ativa: Optional[str] = None
+        # Unidade escolhida nesta sessão (trocar_unidade). Vai no cabeçalho
+        # `unidade` de TODA requisição: o wssei refaz o login a cada chamada e a
+        # "unidade atual" do SEI é a ÚLTIMA usada pelo usuário em qualquer lugar
+        # (outra conversa, a tela do SEI…). Sem o cabeçalho, outra sessão da
+        # mesma pessoa muda a unidade desta no meio de uma operação.
+        self._unidade_escolhida: Optional[str] = None
+        self._nome_usuario: Optional[str] = None
+        # Unidade de trabalho lembrada entre sessões (preferencias.py). É
+        # aplicada logo após o login; se o SEI recusar, é descartada.
+        from mcp_seipro import preferencias
+        self._chave_preferencias = preferencias.chave_usuario(
+            self.base_url, self._orgao, self._usuario
+        )
+        self._unidade_preferida: Optional[str] = (
+            preferencias.unidade(self._chave_preferencias) if self._usuario else None
+        )
+        # Charset dos campos de formulário. O wssei repassa os campos crus ao
+        # núcleo do SEI, que grava em ISO-8859-1: UTF-8 vira "Ã§" no banco.
+        # "utf-8" restaura o comportamento antigo para instalações que já
+        # convertem do lado do servidor.
+        self._form_charset = str(
+            kwargs.get("sei_form_charset", os.environ.get("SEI_FORM_CHARSET", "iso-8859-1"))
+        ).strip().lower()
         self._id_usuario: Optional[str] = None
         self._id_orgao_usuario: Optional[str] = None
         # Cache de metadados estáticos (TTL 1 hora). Evita chamadas REST
@@ -342,13 +372,29 @@ class SEIClient:
     def _cache_set(self, key: str, val: Any) -> None:
         self._cache[key] = (time.monotonic(), val)
 
+    async def _autenticar_se_necessario(
+        self, token_anterior: Optional[str] = None
+    ) -> str:
+        async with self._auth_lock:
+            if token_anterior is None:
+                if not self._token:
+                    await self.autenticar()
+            elif self._token == token_anterior:
+                await self.autenticar()
+
+            return self._token
+
     async def _get_headers(self) -> dict:
-        if not self._token:
-            await self.autenticar()
-        return {"token": self._token}
+        token = await self._autenticar_se_necessario()
+        headers = {"token": token}
+        if self._unidade_escolhida:
+            # TokenValidationMiddleware: `unidade` → alterarUnidadeAtual() antes da rota
+            headers["unidade"] = self._unidade_escolhida
+        return headers
 
     async def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
         """Faz request com re-autenticação automática em caso de 401/403."""
+        self._codificar_formulario(kwargs)
         headers = await self._get_headers()
         kwargs.setdefault("headers", {}).update(headers)
         resp = await self._client.request(method, f"{self.base_url}{path}", **kwargs)
@@ -362,8 +408,11 @@ class SEIClient:
         self._raise_if_waf_block(resp)
         if resp.status_code in (401, 403):
             logger.info("Token expirado, re-autenticando...")
-            await self.autenticar()
-            kwargs["headers"].update({"token": self._token})
+            token_anterior = kwargs["headers"].get("token")
+            token_atual = await self._autenticar_se_necessario(
+                token_anterior
+            )
+            kwargs["headers"].update({"token": token_atual})
             resp = await self._client.request(method, f"{self.base_url}{path}", **kwargs)
             await self._handle_cloudflare(resp)
             self._raise_if_waf_block(resp)
@@ -397,9 +446,18 @@ class SEIClient:
         id_usuario = login_data.get("IdUsuario") or login_data.get("idUsuario")
         if id_usuario is not None:
             self._id_usuario = str(id_usuario)
+        if login_data.get("nome"):
+            self._nome_usuario = str(login_data.get("nome"))
         id_orgao_usuario = login_data.get("IdOrgao") or login_data.get("idOrgao")
         if id_orgao_usuario is not None:
             self._id_orgao_usuario = str(id_orgao_usuario)
+        id_unidade_atual = login_data.get("IdUnidadeAtual") or login_data.get("idUnidadeAtual")
+        if id_unidade_atual is not None:
+            # Login novo devolve a "última unidade" do usuário; se esta sessão
+            # escolheu outra, o cabeçalho `unidade` a impõe em cada requisição.
+            self._unidade_ativa = self._unidade_escolhida or str(id_unidade_atual)
+            self._cache.pop("unidades_usuario", None)
+        await self._aplicar_unidade_preferida(str(id_unidade_atual or ""))
         logger.info("Autenticação SEI bem-sucedida")
         return self._token
 
@@ -599,6 +657,88 @@ class SEIClient:
             raise Exception(f"Erro ao consultar documento externo {id_documento}: {data.get('mensagem')}")
         return data["data"]
 
+    @staticmethod
+    def _ids_csv(itens) -> str:
+        if isinstance(itens, dict):
+            itens = [itens]
+        ids = []
+        for item in itens or []:
+            if isinstance(item, dict):
+                ident = item.get("id") or item.get("idContato") or item.get("idAssunto")
+            else:
+                ident = item
+            if ident not in (None, ""):
+                ids.append(str(ident))
+        return ",".join(ids)
+
+    @classmethod
+    def _payload_alteracao(
+        cls,
+        atual: dict,
+        descricao: str = "",
+        nivel_acesso: str = "",
+        id_hipotese_legal: str = "",
+        externo: bool = False,
+    ) -> dict:
+        """Monta o POST de alteração de documento PRESERVANDO os metadados.
+
+        O wssei (`MdWsSeiDocumentoRN::encapsulaDocumento`) grava TODOS os campos
+        a partir do POST: o que não vier é apagado — descrição, nível de
+        acesso, hipótese, grau de sigilo, observação, assuntos, interessados,
+        destinatários, tipo de conferência e, no externo, número, série, data
+        de elaboração e remetente. Por isso a alteração parte da consulta atual
+        e só troca o que foi pedido.
+        """
+        def atual_str(chave):
+            valor = atual.get(chave)
+            return "" if valor is None else str(valor)
+
+        nivel = str(nivel_acesso or atual_str("nivelAcesso"))
+        hipotese = str(id_hipotese_legal or atual_str("idHipoteseLegal"))
+        grau = atual_str("grauSigilo")
+        if nivel == "0":
+            hipotese, grau = "", ""
+        elif nivel == "1":
+            grau = ""
+
+        payload = {
+            "descricao": descricao or atual_str("descricao"),
+            "nivelAcesso": nivel,
+            "idHipoteseLegal": hipotese,
+            "grauSigilo": grau,
+            "observacao": atual_str("observacao"),
+            "assuntos": cls._ids_csv(atual.get("assuntos")),
+            "interessados": cls._ids_csv(atual.get("interessados")),
+            "destinatarios": cls._ids_csv(atual.get("destinatarios")),
+            "idTipoConferencia": atual_str("idTipoConferencia"),
+        }
+        if externo:
+            payload.update({
+                "numero": atual_str("numero"),
+                "idSerie": atual_str("idSerie"),
+                "dataElaboracao": atual_str("dataElaboracao"),
+                "remetente": cls._ids_csv(atual.get("remetente")).split(",")[0],
+            })
+        return payload
+
+    async def copiar_metadados_documento_interno(
+        self, origem: dict, id_destino: str, descricao: str = ""
+    ) -> dict:
+        """Grava no documento `id_destino` os metadados da consulta `origem`.
+
+        Usa o mesmo payload completo da alteração (nível, hipótese, grau,
+        observação, assuntos, interessados, destinatários). Serve à conversão
+        de documento: a criação não aceita hipótese legal nem assuntos.
+        """
+        payload = self._payload_alteracao(origem, descricao, externo=False)
+        resp = await self._request(
+            "POST", f"/documento/interno/{id_destino}/alterar", data=payload
+        )
+        data = resp.json()
+        if not data.get("sucesso"):
+            raise Exception(f"Erro ao copiar metadados: {data.get('mensagem')}")
+        return data.get("data", {"mensagem": data.get("mensagem")})
+
     async def alterar_documento_interno(
         self,
         id_documento: str,
@@ -609,13 +749,10 @@ class SEIClient:
         """Altera metadados de um documento interno (não o conteúdo).
         Disponível desde mod-wssei 2.0.0 (SEI 4.0.x).
         """
-        payload: dict = {}
-        if descricao:
-            payload["descricao"] = descricao
-        if nivel_acesso:
-            payload["nivelAcesso"] = nivel_acesso
-        if id_hipotese_legal:
-            payload["idHipoteseLegal"] = id_hipotese_legal
+        atual = await self.consultar_documento_interno(id_documento)
+        payload = self._payload_alteracao(
+            atual, descricao, nivel_acesso, id_hipotese_legal, externo=False
+        )
         resp = await self._request(
             "POST", f"/documento/interno/{id_documento}/alterar", data=payload
         )
@@ -640,13 +777,10 @@ class SEIClient:
         conteúdo em memória (`arquivo_bytes` + `nome_arquivo`).
         Disponível desde mod-wssei 2.0.0 (SEI 4.0.x).
         """
-        payload: dict = {}
-        if descricao:
-            payload["descricao"] = descricao
-        if nivel_acesso:
-            payload["nivelAcesso"] = nivel_acesso
-        if id_hipotese_legal:
-            payload["idHipoteseLegal"] = id_hipotese_legal
+        atual = await self.consultar_documento_externo(id_documento)
+        payload = self._payload_alteracao(
+            atual, descricao, nivel_acesso, id_hipotese_legal, externo=True
+        )
 
         if arquivo_path or arquivo_bytes:
             nome, conteudo = self._ler_arquivo(
@@ -841,13 +975,53 @@ class SEIClient:
         cached = self._cache_get("unidades_usuario")
         if cached is not None:
             return cached
-        resp = await self._request("GET", "/usuario/unidades")
+        await self._get_headers()  # garante login → _id_usuario
+        params = {"usuario": self._id_usuario} if self._id_usuario else None
+        resp = await self._request("GET", "/usuario/unidades", params=params)
         data = resp.json()
         if not data.get("sucesso"):
             raise Exception(f"Erro ao listar unidades: {data.get('mensagem')}")
-        result = data.get("data", [])
+        result = list(data.get("data", []) or [])
+        # MdWsSeiUsuarioRN::listarUnidadesUsuario: sem `usuario` o SIP devolve
+        # TODAS as unidades do sistema (6 mil+ em sei.rr.gov.br); com ele,
+        # devolve as do usuário MENOS a unidade atual da sessão — que é
+        # reposta aqui, marcada como atual.
+        atual = str(self._unidade_ativa or "")
+        if atual and not any(str(u.get("id")) == atual for u in result if isinstance(u, dict)):
+            dados_atual = self._cache_get(f"unidade:{atual}") or await self._dados_unidade(atual)
+            result.insert(0, {"id": atual, "sigla": dados_atual.get("sigla"),
+                              "nome": dados_atual.get("nome"), "atual": True})
+        for u in result:
+            if isinstance(u, dict):
+                u.setdefault("atual", str(u.get("id")) == atual)
+                self._cache_set(f"unidade:{u.get('id')}", {"sigla": u.get("sigla"), "nome": u.get("nome")})
         self._cache_set("unidades_usuario", result)
         return result
+
+    async def _dados_unidade(self, id_unidade: str) -> dict:
+        """Sigla e nome de uma unidade qualquer do órgão.
+
+        O loginData só traz `IdUnidadeAtual`, e a lista do usuário omite a
+        unidade atual. A lista completa (`/usuario/unidades` sem `usuario`,
+        milhares de unidades) é dado público do órgão: lida uma vez por hora e
+        compartilhada entre os clientes do mesmo SEI.
+        """
+        agora = time.monotonic()
+        entrada = _UNIDADES_SISTEMA.get(self.base_url)
+        if entrada is None or agora - entrada[0] > 3600:
+            try:
+                resp = await self._request("GET", "/usuario/unidades")
+                data = resp.json()
+                mapa = {
+                    str(u.get("id")): {"sigla": u.get("sigla"), "nome": u.get("nome")}
+                    for u in (data.get("data") or []) if isinstance(u, dict)
+                } if data.get("sucesso") else {}
+            except Exception:
+                logger.debug("Falha ao ler a lista geral de unidades", exc_info=True)
+                mapa = {}
+            entrada = (agora, mapa)
+            _UNIDADES_SISTEMA[self.base_url] = entrada
+        return entrada[1].get(str(id_unidade), {})
 
     async def pesquisar_usuarios(
         self, filtro: str = "", id_orgao: str = "", limit: int = 50, start: int = 0
@@ -868,6 +1042,46 @@ class SEIClient:
             raise Exception(f"Erro ao pesquisar usuários: {data.get('mensagem')}")
         return self._paginated(data, "usuarios", data.get("data", []), start, limit)
 
+    async def _aplicar_unidade_preferida(self, unidade_do_login: str) -> None:
+        """Na primeira autenticação da sessão, passa para a unidade preferida.
+
+        Usa o token recém-emitido direto (sem _request, que chamaria o login de
+        novo). Se o SEI recusar — o usuário perdeu acesso à unidade, por
+        exemplo —, a preferência é apagada e vale a unidade do login.
+        """
+        preferida = self._unidade_preferida
+        self._unidade_preferida = None  # tenta só uma vez por cliente
+        if not preferida or self._unidade_escolhida or preferida == unidade_do_login:
+            if preferida and preferida == unidade_do_login and not self._unidade_escolhida:
+                self._unidade_escolhida = preferida
+            return
+        try:
+            corpo = self._formulario({"unidade": preferida})
+            corpo.setdefault("headers", {})["token"] = self._token
+            resp = await self._client.post(f"{self.base_url}/usuario/alterar/unidade", **corpo)
+            dados = resp.json()
+        except Exception:
+            logger.warning("Falha ao aplicar a unidade preferida", exc_info=True)
+            return
+        if dados.get("sucesso"):
+            self._unidade_escolhida = preferida
+            self._unidade_ativa = preferida
+            self._cache.pop("unidades_usuario", None)
+            logger.info("Unidade de trabalho lembrada aplicada")
+        else:
+            from mcp_seipro import preferencias
+            preferencias.salvar_unidade(self._chave_preferencias, None)
+
+    def _formulario(self, dados: dict) -> dict:
+        kwargs = {"data": dados}
+        self._codificar_formulario(kwargs)
+        return kwargs
+
+    def lembrar_unidade(self, id_unidade: str) -> None:
+        """Grava a unidade como preferida deste usuário (escolha explícita)."""
+        from mcp_seipro import preferencias
+        preferencias.salvar_unidade(self._chave_preferencias, id_unidade)
+
     async def trocar_unidade(self, id_unidade: str) -> dict:
         """Troca a unidade ativa do usuário."""
         resp = await self._request(
@@ -877,6 +1091,9 @@ class SEIClient:
         if not data.get("sucesso"):
             raise Exception(f"Erro ao trocar unidade: {data.get('mensagem')}")
         self._unidade_ativa = id_unidade
+        self._unidade_escolhida = str(id_unidade)
+        # A lista do SIP omite a unidade atual: com a troca, ela muda.
+        self._cache.pop("unidades_usuario", None)
         return {"mensagem": data.get("mensagem")}
 
     async def pesquisar_unidades(
@@ -1086,12 +1303,18 @@ class SEIClient:
         return data["data"]
 
     async def pesquisar_hipoteses_legais(
-        self, filtro: str = "", limit: int = 50, start: int = 0
+        self, filtro: str = "", limit: int = 50, start: int = 0, nivel_acesso: str = ""
     ) -> dict:
-        """Pesquisa hipóteses legais para processos/documentos restritos ou sigilosos."""
+        """Pesquisa hipóteses legais para processos/documentos restritos ou sigilosos.
+
+        `nivel_acesso` ("1" restrito, "2" sigiloso) restringe às hipóteses
+        válidas para aquele nível.
+        """
         params: dict = {"limit": limit, "start": start}
         if filtro:
             params["filter"] = filtro
+        if nivel_acesso:
+            params["nivelAcesso"] = nivel_acesso
         resp = await self._request("GET", "/hipoteseLegal/pesquisar", params=params)
         data = resp.json()
         if not data.get("sucesso"):
@@ -1259,6 +1482,49 @@ class SEIClient:
             raise Exception(f"Erro ao assinar documento: {data.get('mensagem')}")
         return data.get("data", {"mensagem": data.get("mensagem")})
 
+    async def assinar_documentos(
+        self, ids_documentos: list[str], login: str, senha: str, cargo: str,
+        orgao: str = "", id_usuario: str = "",
+    ) -> dict:
+        """Assina vários documentos avulsos numa chamada (POST /documento/assinar/bloco).
+
+        `MdWsSeiDocumentoRN::apiAssinarDocumentos` recebe `arrDocumento` como
+        ids separados por vírgula — não exige bloco de assinatura.
+        """
+        payload = {
+            "arrDocumento": ",".join(str(i) for i in ids_documentos),
+            "orgao": orgao or self._orgao,
+            "cargo": cargo,
+            "login": login,
+            "senha": senha,
+        }
+        if id_usuario:
+            payload["usuario"] = id_usuario
+        resp = await self._request("POST", "/documento/assinar/bloco", data=payload)
+        data = resp.json()
+        if not data.get("sucesso"):
+            raise Exception(f"Erro ao assinar documentos: {data.get('mensagem')}")
+        return data.get("data") or {"mensagem": data.get("mensagem")}
+
+    async def modelo_documento(self, id_serie: str, id_procedimento: str = "") -> dict:
+        """O que o SEI sugere ao criar documento do tipo (GET /documento/tipo/template)."""
+        params = {"id": id_serie}
+        if id_procedimento:
+            params["procedimento"] = id_procedimento
+        resp = await self._request("GET", "/documento/tipo/template", params=params)
+        data = resp.json()
+        if not data.get("sucesso"):
+            raise Exception(f"Erro ao consultar modelo do tipo de documento: {data.get('mensagem')}")
+        return data.get("data") or {}
+
+    async def modelo_processo(self, id_tipo_processo: str) -> dict:
+        """O que o SEI sugere ao criar processo do tipo (GET /processo/tipo/template)."""
+        resp = await self._request("GET", "/processo/tipo/template", params={"id": id_tipo_processo})
+        data = resp.json()
+        if not data.get("sucesso"):
+            raise Exception(f"Erro ao consultar modelo do tipo de processo: {data.get('mensagem')}")
+        return data.get("data") or {}
+
     async def pesquisar_tipos_documento(
         self,
         filtro: str = "",
@@ -1269,8 +1535,14 @@ class SEIClient:
     ) -> dict:
         """Pesquisa tipos de documento (séries) disponíveis.
         Retorna: {data: [{id, nome}, ...], total: N}
+
+        `start` aqui é a PÁGINA (0 = primeira), como nas demais buscas do
+        cliente. Nesta rota o wssei trata `start` como POSIÇÃO 1-based do
+        primeiro item (`array_slice($arr, $start - 1)`), então convertemos;
+        mandar a página crua sobrepunha as páginas (página 1 = página 0
+        deslocada de um item).
         """
-        params: dict = {"limit": limit, "start": start}
+        params: dict = {"limit": limit, "start": start * limit + 1}
         if filtro:
             params["filter"] = filtro
         if favoritos:
@@ -1424,6 +1696,11 @@ class SEIClient:
             self._cache_set(cache_key, result)
         return result
 
+    def _limpar_cache_marcadores(self) -> None:
+        """A lista de marcadores fica em cache 1 h; qualquer mudança a invalida."""
+        for chave in [k for k in self._cache if k.startswith("marcadores:")]:
+            self._cache.pop(chave, None)
+
     async def listar_cores_marcador(self) -> list[dict]:
         """Lista cores disponíveis para marcadores."""
         resp = await self._request("GET", "/marcador/cores/listar")
@@ -1434,6 +1711,7 @@ class SEIClient:
 
     async def criar_marcador(self, nome: str, id_cor: str) -> dict:
         """Cria marcador na unidade atual."""
+        self._limpar_cache_marcadores()
         resp = await self._request(
             "POST", "/marcador/criar", data={"nome": nome, "idCor": id_cor}
         )
@@ -1444,6 +1722,7 @@ class SEIClient:
 
     async def alterar_marcador(self, id_marcador: str, nome: str, id_cor: str) -> dict:
         """Altera nome e/ou cor de um marcador."""
+        self._limpar_cache_marcadores()
         resp = await self._request(
             "POST", f"/marcador/{id_marcador}/alterar",
             data={"nome": nome, "idCor": id_cor},
@@ -1455,6 +1734,7 @@ class SEIClient:
 
     async def excluir_marcadores(self, ids: str) -> dict:
         """Exclui marcador(es). IDs separados por vírgula."""
+        self._limpar_cache_marcadores()
         resp = await self._request(
             "POST", "/marcador/excluir", data={"marcadores": ids}
         )
@@ -1465,6 +1745,7 @@ class SEIClient:
 
     async def desativar_marcadores(self, ids: str) -> dict:
         """Desativa marcador(es) sem excluir. IDs separados por vírgula."""
+        self._limpar_cache_marcadores()
         resp = await self._request(
             "POST", "/marcador/desativar", data={"marcadores": ids}
         )
@@ -1475,6 +1756,7 @@ class SEIClient:
 
     async def reativar_marcadores(self, ids: str) -> dict:
         """Reativa marcador(es) desativados. IDs separados por vírgula."""
+        self._limpar_cache_marcadores()
         resp = await self._request(
             "POST", "/marcador/reativar", data={"marcadores": ids}
         )
@@ -1689,7 +1971,7 @@ class SEIClient:
         """
         resp = await self._request(
             "POST", "/bloco/interno/anotacao/cadastrar",
-            data={"bloco": id_bloco, "protocolo": protocolo, "descricao": descricao},
+            data={"bloco": id_bloco, "protocolo": protocolo, "anotacao": descricao},
         )
         data = resp.json()
         if not data.get("sucesso"):
@@ -1704,18 +1986,27 @@ class SEIClient:
         """
         resp = await self._request(
             "POST", "/bloco/interno/anotacao/alterar",
-            data={"bloco": id_bloco, "protocolo": protocolo, "descricao": descricao},
+            data={"bloco": id_bloco, "protocolo": protocolo, "anotacao": descricao},
         )
         data = resp.json()
         if not data.get("sucesso"):
             raise Exception(f"Erro ao alterar anotação do bloco interno: {data.get('mensagem')}")
         return data.get("data", {"mensagem": data.get("mensagem")})
 
-    async def pesquisar_blocos_internos(self, filtro: str = "", limit: int = 50, start: int = 0) -> dict:
-        """Pesquisa blocos internos."""
+    async def pesquisar_blocos_internos(
+        self, filtro: str = "", limit: int = 50, start: int = 0, estado: str = ""
+    ) -> dict:
+        """Pesquisa blocos internos da unidade atual.
+
+        `filtro` vai como `filter` (palavras da descrição, BlocoRN::pesquisar);
+        `estado` é a lista de códigos separada por vírgula (ex.: "A,C").
+        O wssei ordena por id decrescente (mais recentes primeiro).
+        """
         params: dict = {"limit": limit, "start": start}
         if filtro:
             params["filter"] = filtro
+        if estado:
+            params["estado"] = estado
         resp = await self._request("GET", "/bloco/interno/pesquisar", params=params)
         data = resp.json()
         if not data.get("sucesso"):
@@ -1768,11 +2059,22 @@ class SEIClient:
             raise Exception(f"Erro ao cancelar disponibilização: {data.get('mensagem')}")
         return data.get("data", {"mensagem": data.get("mensagem")})
 
-    async def pesquisar_blocos_assinatura(self, filtro: str = "", limit: int = 50, start: int = 0) -> dict:
-        """Pesquisa blocos de assinatura."""
+    async def pesquisar_blocos_assinatura(
+        self, filtro: str = "", limit: int = 50, start: int = 0, estado: str = "",
+        id_bloco: str = "",
+    ) -> dict:
+        """Pesquisa blocos de assinatura (da unidade e disponibilizados a ela).
+
+        Itens no formato {id, atributos: {descricao, estado, siglaUnidade,
+        unidades, numeroDocumentos}}. `estado`: códigos separados por vírgula.
+        """
         params: dict = {"limit": limit, "start": start}
         if filtro:
             params["filter"] = filtro
+        if estado:
+            params["estado"] = estado
+        if id_bloco:
+            params["id"] = id_bloco
         resp = await self._request("GET", "/bloco/assinatura/pesquisar", params=params)
         data = resp.json()
         if not data.get("sucesso"):
@@ -1870,7 +2172,7 @@ class SEIClient:
         """
         resp = await self._request(
             "POST", "/bloco/assinatura/anotacao/cadastrar",
-            data={"bloco": id_bloco, "documento": documento, "descricao": descricao},
+            data={"bloco": id_bloco, "documento": documento, "anotacao": descricao},
         )
         data = resp.json()
         if not data.get("sucesso"):
@@ -1885,7 +2187,7 @@ class SEIClient:
         """
         resp = await self._request(
             "POST", "/bloco/assinatura/anotacao/alterar",
-            data={"bloco": id_bloco, "documento": documento, "descricao": descricao},
+            data={"bloco": id_bloco, "documento": documento, "anotacao": descricao},
         )
         data = resp.json()
         if not data.get("sucesso"):
@@ -1938,7 +2240,7 @@ class SEIClient:
         async def _enviar() -> httpx.Response:
             headers = await self._get_headers()
             return await self._client.post(
-                url, headers=headers, data=data,
+                url, headers=headers, data=self._campos_multipart(data),
                 files={"anexo": (nome, io.BytesIO(conteudo))},
             )
 
@@ -1999,6 +2301,7 @@ class SEIClient:
         arquivo_bytes: bytes = b"",
         nome_arquivo: str = "",
         data_elaboracao: str = "",
+        id_hipotese_legal: str = "",
     ) -> dict:
         """Cria documento externo com upload de arquivo em um processo SEI.
 
@@ -2019,7 +2322,7 @@ class SEIClient:
                 "descricao": descricao,
                 "dataElaboracao": data_elaboracao or datetime.now().strftime("%d/%m/%Y"),
                 "nivelAcesso": nivel_acesso,
-                "idHipoteseLegal": "",
+                "idHipoteseLegal": id_hipotese_legal,
                 "grauSigilo": "",
                 "idUnidadeGeradoraProtocolo": id_unidade,
                 "assuntos": "",
@@ -2075,15 +2378,41 @@ class SEIClient:
             raise Exception(f"Erro ao listar sobrestamentos: {data.get('mensagem')}")
         return data.get("data", [])
 
-    async def listar_unidades_processo(self, id_procedimento: str) -> list[dict]:
-        """Lista unidades onde o processo está aberto."""
-        resp = await self._request(
-            "GET", f"/processo/listar/unidades/{id_procedimento}"
-        )
+    async def listar_unidades_processo(self, id_procedimento: str) -> dict:
+        """Lista as unidades onde o processo está aberto (e a quem está atribuído).
+
+        A rota `/processo/listar/unidades/{id}` do wssei, apesar do nome, conta
+        processos RELACIONADOS (RelProtocoloProtocolo) e devolve só um número.
+        As unidades de abertura vêm em `dadosAbertura` de `GET /processo/{id}`
+        (MdWsSeiProcedimentoRN::listarUnidadeAberturaProcedimento).
+        """
+        resp = await self._request("GET", f"/processo/{id_procedimento}")
         data = resp.json()
         if not data.get("sucesso"):
-            raise Exception(f"Erro ao listar unidades: {data.get('mensagem')}")
-        return data.get("data", [])
+            raise Exception(f"Erro ao consultar processo: {data.get('mensagem')}")
+        item = data.get("data") or {}
+        if isinstance(item, list):
+            item = item[0] if item else {}
+        atrib = item.get("atributos") if isinstance(item.get("atributos"), dict) else item
+        aberto = atrib.get("dadosAbertura") or {}
+        unidades = aberto.get("unidades") or []
+        lista = aberto.get("lista") or []
+        resultado = []
+        for i, u in enumerate(unidades):
+            rotulo = (lista[i] or {}).get("sigla", "") if i < len(lista) else ""
+            entrada = {"id": str(u.get("id") or ""), "sigla": u.get("nome")}
+            marca = " (atribuído a "
+            if marca in rotulo:
+                entrada["atribuido_a"] = rotulo.split(marca, 1)[1].rstrip(")")
+            elif rotulo and rotulo != u.get("nome"):
+                entrada["usuario"] = rotulo  # processo sigiloso: aberto com o usuário
+            resultado.append(entrada)
+        return {
+            "processo": str(id_procedimento),
+            "info": html.unescape(str(aberto.get("info") or "")),
+            "total": len(resultado),
+            "unidades": resultado,
+        }
 
     async def listar_interessados(self, id_procedimento: str) -> list[dict]:
         """Lista interessados de um processo."""
@@ -2142,9 +2471,30 @@ class SEIClient:
             "GET", f"/processo/verifica/acesso/{id_procedimento}"
         )
         data = resp.json()
-        if not data.get("sucesso"):
-            raise Exception(f"Erro ao verificar acesso: {data.get('mensagem')}")
-        return data.get("data", {})
+        if data.get("sucesso"):
+            return data.get("data", {})
+
+        # A rota do wssei 3.0.x nunca lê `{protocolo}` da URL (a variável fica
+        # indefinida em MdWsSeiServicosV2) e responde "Processo não encontrado"
+        # para qualquer processo. Contorno: a consulta rica do processo aplica
+        # as mesmas regras de acesso do SEI.
+        mensagem = str(data.get("mensagem") or "")
+        if "não encontrado" not in mensagem.lower() and "nao encontrado" not in mensagem.lower():
+            raise Exception(f"Erro ao verificar acesso: {mensagem}")
+        resp2 = await self._request("GET", f"/processo/consultar/{id_procedimento}")
+        dados = resp2.json()
+        if dados.get("sucesso"):
+            rico = dados.get("data") or {}
+            return {
+                "acesso": True,
+                "nivelAcesso": rico.get("nivelAcesso"),
+                "_fonte": "consulta do processo (a rota verifica/acesso do wssei está com defeito)",
+            }
+        return {
+            "acesso": False,
+            "mensagem": html.unescape(str(dados.get("mensagem") or "")),
+            "_fonte": "consulta do processo (a rota verifica/acesso do wssei está com defeito)",
+        }
 
     async def listar_relacionamentos(self, id_procedimento: str) -> list[dict]:
         """Lista processos relacionados.
@@ -2411,6 +2761,60 @@ class SEIClient:
     # ------------------------------------------------------------------
     # Bloco de assinatura — assinar
     # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # Codificação de formulário (ISO-8859-1)
+    # ------------------------------------------------------------------
+
+    # Tipografia comum fora do ISO-8859-1 → equivalente legível. Em campos de
+    # texto puro (descrição, especificação, anotação) uma entidade HTML
+    # apareceria literalmente; por isso translitera em vez de escapar.
+    _TRANSLITERAR = {
+        "\u2013": "-", "\u2014": "-", "\u2212": "-",
+        "\u2018": "'", "\u2019": "'", "\u201a": "'",
+        "\u201c": '"', "\u201d": '"', "\u201e": '"',
+        "\u2026": "...", "\u2022": "-", "\u00a0": " ",
+        "\u2122": "(TM)", "\u20ac": "EUR",
+    }
+
+    @classmethod
+    def _para_latin1(cls, valor) -> bytes:
+        texto = str(valor)
+        for de, para in cls._TRANSLITERAR.items():
+            if de in texto:
+                texto = texto.replace(de, para)
+        return texto.encode("iso-8859-1", errors="replace")
+
+    def _usar_latin1(self) -> bool:
+        return self._form_charset in ("iso-8859-1", "latin-1", "latin1")
+
+    def _codificar_formulario(self, kwargs: dict) -> None:
+        """Troca `data=dict` por corpo urlencoded em ISO-8859-1 (in-place)."""
+        dados = kwargs.get("data")
+        if not self._usar_latin1() or not isinstance(dados, dict) or "files" in kwargs:
+            return
+        from urllib.parse import urlencode
+
+        pares = []
+        for chave, valor in dados.items():
+            if valor is None:
+                continue
+            valores = valor if isinstance(valor, (list, tuple)) else [valor]
+            for v in valores:
+                pares.append((str(chave), self._para_latin1(v)))
+        kwargs.pop("data")
+        kwargs["content"] = urlencode(pares).encode("ascii")
+        kwargs.setdefault("headers", {})["Content-Type"] = (
+            "application/x-www-form-urlencoded; charset=ISO-8859-1"
+        )
+
+    def _campos_multipart(self, dados: dict) -> dict:
+        if not self._usar_latin1():
+            return dados
+        return {
+            k: (self._para_latin1(v) if isinstance(v, str) else v)
+            for k, v in dados.items()
+        }
 
     async def assinar_bloco(
         self, id_bloco: str, login: str, senha: str,

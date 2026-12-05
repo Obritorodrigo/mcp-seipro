@@ -124,7 +124,7 @@ Com o MCP SEI Pro configurado, basta conversar com o Claude em linguagem natural
 - *"Quais processos da unidade GPF estão sem movimentação há mais de 30 dias?"*
 - *"Compare o conteúdo dos documentos 2843449 e 2843450"*
 
-## Tools disponíveis (116)
+## Tools disponíveis (126)
 
 ### Sistema e metadados (3)
 
@@ -146,10 +146,17 @@ Com o MCP SEI Pro configurado, basta conversar com o Claude em linguagem natural
 | `sei_listar_usuarios` | Lista usuários (filtra por unidade ativa e nome) |
 | `sei_pesquisar_usuarios` | Busca usuários por palavra-chave no órgão |
 
-### Processos — consulta (11)
+### Processos — consulta (13)
 
 | Tool | Descrição |
 |------|-----------|
+| `sei_listar_pendencias` | Resumo do dia: prazos, não lidos, documento novo, atribuídos a mim, blocos de assinatura e documentos sem assinatura |
+| `sei_listar_prazos` | Processos com retorno programado ou marcador com data, vencidos ou vencendo |
+| `sei_buscar_prazos_no_texto` | Encontra prazos escritos nos documentos ("até 04/11/2026", "no prazo de 5 dias úteis") |
+| `sei_marcar_prazo` | Registra um prazo no processo com um marcador existente da unidade |
+| `sei_consultar_modelo_documento` | Sugestões do SEI para criar documento do tipo (assuntos, interessados, destinatários) |
+| `sei_consultar_modelo_processo` | Sugestões do SEI para criar processo do tipo (assuntos, níveis, hipótese) |
+| `sei_assinar_documentos` | Assina vários documentos avulsos de uma vez, conferindo cada um |
 | `sei_listar_processos` | Lista caixa da unidade via scraper web (~23× mais rápido que REST). Suporta `apenas_meus`, `tipo`, `filtro` |
 | `sei_pesquisar_processos` | Pesquisa por texto, descrição, datas, unidade geradora, assunto ou grupo de acompanhamento |
 | `sei_consultar_processo` | **Híbrido**: REST (especificacao, assuntos, interessados, observacoes) + Web (lista de documentos da árvore) em paralelo |
@@ -196,7 +203,7 @@ Com o MCP SEI Pro configurado, basta conversar com o Claude em linguagem natural
 | `sei_renunciar_credenciamento` | Renuncia ao próprio acesso |
 | `sei_cassar_credenciamento` | Revoga acesso de um usuário |
 
-### Documentos — leitura (8)
+### Documentos — leitura (9)
 
 | Tool | Descrição |
 |------|-----------|
@@ -205,14 +212,16 @@ Com o MCP SEI Pro configurado, basta conversar com o Claude em linguagem natural
 | `sei_listar_documentos` | Lista documentos com `ordem` (asc/desc), `limite`/`offset` e list view enxuta (`resumido`) |
 | `sei_ler_documento` | Lê documento (HTML ou PDF/OCR) em Markdown |
 | `sei_baixar_anexo` | Baixa documento externo em base64 (max 10MB) |
+| `sei_consultar_documento_interno` | Consulta metadados de documento interno (assuntos, interessados, destinatários, observação) |
 | `sei_consultar_documento_externo` | Consulta metadados de documento externo |
 | `sei_listar_assinaturas` | Lista assinaturas de um documento |
 | `sei_listar_blocos_documento` | Lista blocos de assinatura do documento |
 
-### Documentos — escrita (10)
+### Documentos — escrita (11)
 
 | Tool | Descrição |
 |------|-----------|
+| `sei_converter_documento` | Converte documento para outro tipo (ex.: Despacho → Ofício), copiando conteúdo e metadados |
 | `sei_criar_documento` | Cria documento interno vazio |
 | `sei_criar_documento_externo` | Cria documento externo — upload por `arquivo_base64` (+`nome_arquivo`) ou `arquivo_path` |
 | `sei_alterar_documento_interno` | Altera metadados de documento interno |
@@ -291,10 +300,11 @@ Com o MCP SEI Pro configurado, basta conversar com o Claude em linguagem natural
 | `sei_criar_grupo_acompanhamento` | Cria grupo de acompanhamento |
 | `sei_excluir_grupo_acompanhamento` | Exclui grupo de acompanhamento |
 
-### Bloco interno (10)
+### Bloco interno (11)
 
 | Tool | Descrição |
 |------|-----------|
+| `sei_pesquisar_blocos_internos` | Pesquisa blocos pelo nome (ignora acento, maiúsculas e ordem das palavras) |
 | `sei_criar_bloco_interno` | Cria bloco interno |
 | `sei_alterar_bloco_interno` | Altera descrição do bloco |
 | `sei_excluir_bloco_interno` | Exclui bloco(s) |
@@ -321,7 +331,7 @@ Com o MCP SEI Pro configurado, basta conversar com o Claude em linguagem natural
 | `sei_listar_documentos_bloco_assinatura` | Lista documentos do bloco |
 | `sei_disponibilizar_bloco_assinatura` | Disponibiliza bloco para assinatura |
 | `sei_cancelar_disponibilizacao_bloco` | Cancela disponibilização |
-| `sei_pesquisar_blocos_assinatura` | Pesquisa blocos existentes |
+| `sei_pesquisar_blocos_assinatura` | Pesquisa blocos pelo nome (ignora acento, maiúsculas e ordem das palavras) |
 | `sei_assinar_bloco` | Assina todos os documentos de um bloco |
 | `sei_assinar_documentos_bloco` | Assina documentos específicos de um bloco |
 | `sei_anotar_documento_bloco_assinatura` | Cria anotação em documento do bloco |
@@ -517,7 +527,9 @@ Variáveis de segurança recomendadas:
 |----------|--------|----------|
 | `SEI_ALLOWED_HOSTS` | vazio (qualquer host público) | Hosts do SEI aceitos no login, separados por vírgula: exato (`sei.orgao.gov.br`), sufixo (`*.gov.br`) ou curinga de um rótulo (`sei.*.gov.br`). Fecha SSRF e DNS rebinding — **defina em produção** |
 | `OAUTH_ALLOWED_REDIRECT_HOSTS` | `claude.ai,claude.com` | Hosts https aceitos como `redirect_uri` de clientes OAuth. Loopback (`localhost`) é sempre aceito. `*` libera qualquer https |
-| `MCP_BLOQUEIOS` | `~/mcp-compartilhado/bloqueados.json` | Lista de bloqueio de usuários compartilhada com os conectores do FIPLAN RR e do SGP2RR (quem bloqueia são os administradores deles). Login ou CPF da lista: tokens recusados e login negado. Sem o arquivo, ninguém é bloqueado |
+| `MCP_BLOQUEIOS` | `~/mcp-compartilhado/bloqueados.json` | Lista de bloqueio de usuários compartilhada com os conectores do FIPLAN RR e do SGP2RR. Login ou CPF da lista: tokens recusados e login negado. Sem o arquivo, ninguém é bloqueado |
+| `SEI_ADMINS` | `admins.txt` na pasta de `SEI_AUDITORIA_LOG` | Logins do SEI (um por linha) que podem usar `sei_admin_bloqueios`, `sei_admin_bloquear` e `sei_admin_desbloquear`. Sem o arquivo, ninguém é administrador |
+| `SEI_ENVIO_MINUTOS` / `SEI_ENVIO_MAX_MB` | 30 / 100 | Validade do link de envio de arquivos (`sei_preparar_envio`) e tamanho máximo por arquivo |
 | `SEI_SECRET_HOSTS` | host de `SEI_URL` | Hosts que podem receber `SEI_EXTRA_HEADERS` / `SEI_CF_CLEARANCE`. Para outros hosts esses segredos não são enviados |
 | `OAUTH_ACCESS_TTL` / `OAUTH_REFRESH_TTL` / `OAUTH_SESSION_MAX` | 1 h / 14 d / 30 d | Validade do access token, do refresh token (rotativo) e teto absoluto da sessão, em segundos |
 

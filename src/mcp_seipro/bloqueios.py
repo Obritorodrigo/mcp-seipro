@@ -8,8 +8,8 @@ Cada entrada é um login (minúsculas) ou um CPF (só dígitos):
     {"henrique.sagica": {"por": "rodrigo.silva", "em": "2026-12-05T08:30:00-04:00",
                          "motivo": "...", "conector": "fiplan"}}
 
-No SEI Pro o arquivo só é lido (o bloqueio é feito nos conectores do FIPLAN e do SGP2RR, que têm
-administradores); sem o arquivo, ninguém está bloqueado. Só biblioteca padrão. A leitura fica em cache e só relê o arquivo quando ele muda, porque
+No SEI Pro os administradores (admin_bloqueios.py) também bloqueiam; sem o arquivo, ninguém está
+bloqueado. Só biblioteca padrão. A leitura fica em cache e só relê o arquivo quando ele muda, porque
 `bloqueado()` é chamado a cada requisição.
 """
 from __future__ import annotations
