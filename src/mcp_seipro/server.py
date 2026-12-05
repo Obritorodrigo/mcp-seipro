@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import time
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -20,7 +21,7 @@ from mcp_seipro.shaping import shape_processo_resumido
 from mcp_seipro.html_utils import (
     html_to_text, html_to_markdown,
     pdf_to_text, pdf_to_markdown,
-    normalizar_entidades_html, sanitize_iso8859,
+    normalizar_entidades_html, sanitize_iso8859, corrigir_classe_ancora_sei,
 )
 from mcp_seipro.sei_styles import (
     SEI_STYLES, STYLE_SHORTCUTS,
@@ -35,12 +36,16 @@ MAX_BINARY_SIZE = 10 * 1024 * 1024  # 10 MB
 # Detecta modo HTTP (Railway injeta PORT)
 _http_mode = bool(os.environ.get("PORT"))
 _http_port = int(os.environ.get("PORT", 8000))
+# Atrás de proxy reverso na mesma máquina, 127.0.0.1. Em container, use HOST=0.0.0.0.
+_http_host = os.environ.get("HOST", "127.0.0.1")
 
 
 @asynccontextmanager
 async def lifespan(server: FastMCP):
     if _http_mode:
-        # Modo HTTP: clients criados por request com credenciais do token OAuth
+        # Modo HTTP stateless: o SDK recria este contexto a CADA request, então
+        # ele não serve de cache. Os clientes por sessão OAuth vivem em
+        # `_cache_clientes` (nível de módulo) — ver `_obter_cliente_sessao`.
         yield {"sei": None, "sei_web": None}
     else:
         # Modo stdio: clients com credenciais das env vars
@@ -66,31 +71,121 @@ def _exigir_url_permitida(creds: dict) -> None:
         raise ValueError(f"{erro} Reconecte o MCP.")
 
 
+def _credenciais_sessao():
+    """Valida o token e identifica a sessão OAuth."""
+    from mcp.server.auth.middleware.auth_context import get_access_token
+    from mcp_seipro.auth import _abrir_token
+
+    access = get_access_token()
+    if not access:
+        raise ValueError("Autenticacao necessaria. Reconecte o MCP.")
+
+    payload = _abrir_token(access.token)
+    if not payload or payload.get("typ") != "access":
+        raise ValueError("Token invalido ou expirado. Reconecte o MCP.")
+
+    sid = payload.get("sid")
+    creds = payload.get("sei")
+
+    if not sid or not isinstance(creds, dict):
+        raise ValueError("Sessao OAuth invalida.")
+
+    _exigir_url_permitida(creds)
+    return sid, creds
+
+
+# ---------------------------------------------------------------------------
+# Cache de clientes por sessão OAuth (modo HTTP)
+# ---------------------------------------------------------------------------
+# Sem cache, cada chamada de tool criaria um SEIClient novo e faria um login
+# novo no SEI. A chave combina tipo + sid + hash das credenciais: duas sessões
+# nunca compartilham cliente, e uma sessão cujas credenciais mudem ganha outro.
+# Revogação continua valendo: `_credenciais_sessao` reabre o token a cada
+# chamada, então uma sessão revogada nem chega a consultar o cache.
+
+_CACHE_TTL = float(os.environ.get("SEI_CLIENT_CACHE_TTL", "600"))
+_CACHE_MAX = int(os.environ.get("SEI_CLIENT_CACHE_MAX", "200"))
+_CACHE_GRACA_FECHAR = 120.0  # s antes de fechar um cliente despejado
+
+# chave -> [ultimo_uso (monotonic), cliente]
+_cache_clientes: dict[tuple[str, str, str], list] = {}
+
+
+def _hash_credenciais(creds: dict) -> str:
+    import hashlib
+
+    bruto = json.dumps(creds, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(bruto).hexdigest()
+
+
+def _fechar_depois(cliente) -> None:
+    """Fecha o cliente despejado após uma carência.
+
+    A carência evita fechar um cliente que uma request concorrente ainda está
+    usando (ex.: despejo por limite de tamanho sob carga).
+    """
+    fechar = getattr(cliente, "close", None)
+    if fechar is None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    def _agendar():
+        async def _fechar():
+            try:
+                await fechar()
+            except Exception:
+                logger.debug("Erro ao fechar cliente SEI despejado", exc_info=True)
+        loop.create_task(_fechar())
+
+    loop.call_later(_CACHE_GRACA_FECHAR, _agendar)
+
+
+def _podar_cache(agora: float) -> None:
+    for chave, (ultimo_uso, cliente) in list(_cache_clientes.items()):
+        if agora - ultimo_uso > _CACHE_TTL:
+            del _cache_clientes[chave]
+            _fechar_depois(cliente)
+    excesso = len(_cache_clientes) - (_CACHE_MAX - 1)
+    if excesso > 0:
+        mais_antigos = sorted(_cache_clientes.items(), key=lambda kv: kv[1][0])[:excesso]
+        for chave, (_, cliente) in mais_antigos:
+            del _cache_clientes[chave]
+            _fechar_depois(cliente)
+
+
+def _obter_cliente_sessao(tipo: str, fabrica):
+    """Devolve o cliente (`tipo` = 'rest' | 'web') da sessão OAuth corrente."""
+    import time as _time
+
+    sid, creds = _credenciais_sessao()
+    chave = (tipo, sid, _hash_credenciais(creds))
+    agora = _time.monotonic()
+
+    entrada = _cache_clientes.get(chave)
+    if entrada is not None and agora - entrada[0] > _CACHE_TTL:
+        entrada = None  # expirado: _podar_cache o fecha logo abaixo
+    if entrada is None:
+        entrada = [agora, fabrica(creds)]
+    else:
+        entrada[0] = agora
+    _podar_cache(agora)  # antes de reinserir: o atual nunca é despejado
+    _cache_clientes[chave] = entrada
+    return entrada[1]
+
+
 def _get_client(ctx: Context) -> SEIClient:
-    """Obtém o SEIClient REST, criando sob demanda em modo HTTP."""
-    client = ctx.request_context.lifespan_context.get("sei")
-    if client is not None:
+    """Retorna o cliente REST: das env vars (stdio) ou da sessão OAuth (HTTP)."""
+    if not _http_mode:
+        client = ctx.request_context.lifespan_context.get("sei")
+        if client is None:
+            raise ValueError("SEIClient nao configurado. Verifique as variaveis de ambiente.")
         return client
-
-    # Modo HTTP: extrai credenciais do token OAuth
-    if _http_mode:
-        from mcp.server.auth.middleware.auth_context import get_access_token
-        from mcp_seipro.auth import get_sei_credentials_from_token
-
-        access_token = get_access_token()
-        if not access_token:
-            raise ValueError("Autenticacao necessaria. Reconecte o MCP.")
-
-        creds = get_sei_credentials_from_token(access_token.token)
-        if not creds:
-            raise ValueError("Token invalido ou expirado. Reconecte o MCP.")
-        _exigir_url_permitida(creds)
-
-        client = SEIClient(**creds, permitir_arquivo_local=False)
-        ctx.request_context.lifespan_context["sei"] = client
-        return client
-
-    raise ValueError("SEIClient nao configurado. Verifique as variaveis de ambiente.")
+    return _obter_cliente_sessao(
+        "rest", lambda creds: SEIClient(**creds, permitir_arquivo_local=False)
+    )
 
 
 def _web_scraper_enabled() -> bool:
@@ -105,31 +200,13 @@ def _web_scraper_enabled() -> bool:
 
 
 def _get_web_client(ctx: Context) -> SEIWebClient:
-    """Obtém o SEIWebClient (scraper), criando sob demanda em modo HTTP.
-
-    O scraper mantém estado de sessão (cookies + infra_hash) e por isso é
-    instanciado uma vez por contexto, não por chamada.
-    """
-    client = ctx.request_context.lifespan_context.get("sei_web")
-    if client is not None:
+    """Retorna o cliente web (scraper): stdio ou isolado por sessão OAuth."""
+    if not _http_mode:
+        client = ctx.request_context.lifespan_context.get("sei_web")
+        if client is None:
+            raise ValueError("SEIWebClient nao configurado.")
         return client
-
-    if _http_mode:
-        from mcp.server.auth.middleware.auth_context import get_access_token
-        from mcp_seipro.auth import get_sei_credentials_from_token
-
-        access_token = get_access_token()
-        if not access_token:
-            raise ValueError("Autenticacao necessaria. Reconecte o MCP.")
-        creds = get_sei_credentials_from_token(access_token.token)
-        if not creds:
-            raise ValueError("Token invalido ou expirado. Reconecte o MCP.")
-        _exigir_url_permitida(creds)
-        client = SEIWebClient(**creds)
-        ctx.request_context.lifespan_context["sei_web"] = client
-        return client
-
-    raise ValueError("SEIWebClient nao configurado.")
+    return _obter_cliente_sessao("web", lambda creds: SEIWebClient(**creds))
 
 
 _http_kwargs = {}
@@ -142,7 +219,7 @@ if _http_mode:
     _provider = SEIProOAuthProvider()
 
     _http_kwargs = {
-        "host": "0.0.0.0",
+        "host": _http_host,
         "port": _http_port,
         "stateless_http": True,
         "transport_security": TransportSecuritySettings(
@@ -204,7 +281,10 @@ mcp = FastMCP(
         "Compatibilidade: SEI 4.0.x→mod-wssei 2.0.x | SEI 4.1.1→2.2.0 | SEI 5.0.x→3.0.x. "
         "Se um endpoint falhar com erro inesperado (404, método não encontrado), "
         "use sei_versao para verificar a versão e informe ao usuário qual versão "
-        "do SEI/mod-wssei é necessária. Pergunte a versão do SEI ao usuário caso precise."
+        "do SEI/mod-wssei é necessária. Pergunte a versão do SEI ao usuário caso precise. "
+        "sei_admin_bloquear / sei_admin_desbloquear (só administradores): chame primeiro sem "
+        "confirmar, mostre a prévia ao usuário e só repita com confirmar=true depois da "
+        "confirmação explícita dele."
     ),
     lifespan=lifespan,
 )
@@ -385,9 +465,38 @@ async def _resolver_processo(client: SEIClient, referencia: str) -> str:
     referencia = referencia.strip()
     # Se contém ponto ou barra, é protocolo formatado
     if "." in referencia or "/" in referencia:
-        proc = await client.consultar_processo(referencia)
-        return str(proc.get("IdProcedimento", ""))
+        ultimo_erro = None
+        for candidato in _variantes_protocolo(referencia):
+            try:
+                proc = await client.consultar_processo(candidato)
+            except Exception as e:  # formato não reconhecido pelo órgão
+                ultimo_erro = e
+                continue
+            id_proc = str((proc or {}).get("IdProcedimento") or "")
+            if id_proc:
+                return id_proc
+        if ultimo_erro:
+            raise ultimo_erro
+        raise ValueError(f"Processo {referencia} não encontrado.")
     return referencia
+
+
+def _variantes_protocolo(referencia: str) -> list[str]:
+    """O número como digitado e com o separador do dígito trocado.
+
+    Cada órgão formata o dígito verificador de um jeito: ANTAQ usa
+    `50300.018905/2018-67`, Roraima `35101.001300/2026.08`. Quem digita
+    costuma usar o formato de outro órgão; a consulta do SEI só acha o exato.
+    """
+    variantes = [referencia]
+    if "/" in referencia:
+        prefixo, sufixo = referencia.rsplit("/", 1)
+        for de, para in (("-", "."), (".", "-")):
+            if de in sufixo:
+                ano, digito = sufixo.rsplit(de, 1)
+                variantes.append(f"{prefixo}/{ano}{para}{digito}")
+                break
+    return variantes
 
 
 def _json(data) -> str:
@@ -437,31 +546,65 @@ def _error(msg: str) -> str:
 
 
 @mcp.tool()
-async def sei_listar_unidades(ctx: Context) -> str:
+async def sei_listar_unidades(filtro: str = "", ctx: Context = None) -> str:
     """Lista as unidades às quais o usuário autenticado tem acesso no SEI.
 
-    Retorna id, sigla e nome de cada unidade. Use o id para trocar
-    de unidade com sei_trocar_unidade.
+    Retorna id, sigla, nome e `atual` (unidade ativa da sessão). Use o id
+    para trocar de unidade com sei_trocar_unidade.
+
+    - filtro: parte da sigla ou do nome (ignora acento e maiúsculas)
     """
     try:
         client = _get_client(ctx)
-        result = await client.listar_unidades_usuario()
-        return _json(result)
+        unidades = await client.listar_unidades_usuario()
+        termos = _normalizar_busca(filtro).split()
+        if termos:
+            unidades = [
+                u for u in unidades
+                if all(t in _normalizar_busca(f"{u.get('sigla', '')} {u.get('nome', '')}") for t in termos)
+            ]
+        return _json({"total": len(unidades), "unidades": unidades})
     except Exception as e:
         return _error(str(e))
 
 
 @mcp.tool()
-async def sei_trocar_unidade(id_unidade: str, ctx: Context) -> str:
-    """Troca a unidade ativa do usuário no SEI.
+async def sei_trocar_unidade(id_unidade: str, ctx: Context = None) -> str:
+    """Troca a unidade ativa do usuário no SEI e a lembra para as próximas sessões.
 
-    Após trocar, operações como sei_listar_processos mostrarão
-    a caixa da nova unidade. Use sei_listar_unidades para ver
-    as unidades disponíveis e seus IDs.
+    Aceita o id da unidade (ex.: "110001335") ou a sigla (ex.: "SEJUC/DEPLAF",
+    sem diferenciar acento/maiúsculas). A unidade escolhida vira a unidade de
+    trabalho deste usuário: as próximas conversas já começam nela. Use
+    sei_listar_unidades para ver as disponíveis.
     """
     try:
         client = _get_client(ctx)
-        result = await client.trocar_unidade(id_unidade)
+        alvo = str(id_unidade).strip()
+        sigla = None
+        if not alvo.isdigit():
+            unidades = await client.listar_unidades_usuario()
+            procurado = _normalizar_busca(alvo)
+            exatas = [u for u in unidades if _normalizar_busca(str(u.get("sigla") or "")) == procurado]
+            if len(exatas) != 1:
+                parecidas = [u for u in unidades
+                             if procurado in _normalizar_busca(f"{u.get('sigla', '')} {u.get('nome', '')}")]
+                if len(parecidas) == 1:
+                    exatas = parecidas
+                else:
+                    return _json({
+                        "error": (f"Unidade {alvo!r} não encontrada entre as suas." if not parecidas
+                                  else f"Mais de uma unidade corresponde a {alvo!r}."),
+                        "unidades_disponiveis": parecidas or unidades,
+                        "dica": "Nada foi alterado. Informe o `id` ou a sigla exata.",
+                    })
+            alvo, sigla = str(exatas[0].get("id")), exatas[0].get("sigla")
+        result = await client.trocar_unidade(alvo)
+        client.lembrar_unidade(alvo)
+        if isinstance(result, dict):
+            result["id_unidade"] = alvo
+            if sigla:
+                result["sigla"] = sigla
+            result["lembrada"] = True
         return _json(result)
     except Exception as e:
         return _error(str(e))
@@ -796,6 +939,20 @@ async def sei_buscar_documento(
         return _error(str(e))
 
 
+async def _resolver_documentos(client: SEIClient, referencias: str) -> str:
+    """Resolve uma lista "a, b, c" de números SEI/ids internos para ids internos (CSV).
+
+    As rotas de bloco e assinatura recebem o id interno; o número SEI que o
+    usuário vê colide com ids de magnitude parecida e cairia em OUTRO documento
+    sem aviso (visto ao vivo: 24846961 → documento 22734049).
+    """
+    ids = []
+    for ref in [r.strip() for r in str(referencias).split(",") if r.strip()]:
+        doc_id, _ = await _resolver_documento(client, ref)
+        ids.append(str(doc_id))
+    return ",".join(ids)
+
+
 async def _resolver_documento(client: SEIClient, referencia: str) -> tuple[str, str]:
     """Resolve uma referência de documento para (id_interno, tipo_documento).
 
@@ -815,6 +972,7 @@ async def _resolver_documento(client: SEIClient, referencia: str) -> tuple[str, 
     referencia = referencia.strip()
 
     # Estratégia 1: consulta direta pelo número SEI (não depende de indexação)
+    numero_existe_sem_acesso = None
     if referencia.isdigit():
         try:
             doc = await client.consultar_documento_interno_formatado(referencia)
@@ -834,8 +992,13 @@ async def _resolver_documento(client: SEIClient, referencia: str) -> tuple[str, 
                     except Exception:
                         pass
                 return id_interno, tipo
-        except Exception:
-            pass
+        except Exception as e:
+            # consultarDocumentoInternoFormatado acha o número em QUALQUER
+            # unidade e só depois checa acesso: "não encontrado" = o número SEI
+            # não existe; outro erro = existe, mas a unidade atual não o vê.
+            msg = str(e)
+            if "não encontrado" not in msg.lower() and "nao encontrado" not in msg.lower():
+                numero_existe_sem_acesso = msg
 
     # Estratégia 2: Pesquisa Solr (mais confiável, evita confusão id/proto)
     try:
@@ -858,6 +1021,17 @@ async def _resolver_documento(client: SEIClient, referencia: str) -> tuple[str, 
                 continue
     except Exception:
         pass
+
+    # O número é de um documento que existe mas não está acessível na unidade
+    # atual. Tratá-lo como id interno acertaria OUTRO documento (números SEI e
+    # ids internos têm a mesma ordem de grandeza): visto ao vivo, "24847106"
+    # caiu num Empenho de outra secretaria.
+    if numero_existe_sem_acesso:
+        raise ValueError(
+            f"O documento SEI {referencia} existe, mas a unidade atual não tem acesso a ele "
+            f"({numero_existe_sem_acesso}). Troque para a unidade do processo com "
+            "sei_trocar_unidade e tente de novo."
+        )
 
     # Estratégia 3: Tentar como id direto (para quando o usuário informa o id interno)
     # Só tenta se o Solr não encontrou nada — para evitar confusão
@@ -1334,15 +1508,20 @@ async def sei_criar_documento(
     descricao: str = "",
     nivel_acesso: str = "0",
     id_unidade: str = "",
+    hipotese_legal: str = "",
     ctx: Context = None,
 ) -> str:
     """Cria um novo documento interno (nativo) em um processo SEI.
 
     Parâmetros:
     - processo: protocolo formatado (ex: 50300.018905/2018-67) ou IdProcedimento
-    - id_serie: código do tipo de documento (use sei_pesquisar_tipos_documento)
+    - id_serie: tipo do documento — id (ex.: "290") ou nome (ex.: "Ofício",
+      "despacho"; sem acento/maiúsculas, nome exato tem precedência)
     - descricao: descrição/título do documento
-    - nivel_acesso: 0=público, 1=restrito, 2=sigiloso
+    - nivel_acesso: publico, restrito ou sigiloso (ou 0, 1, 2)
+    - hipotese_legal: id ou nome da hipótese — obrigatória para restrito/sigiloso.
+      Sem ela (ou com nome ambíguo) NADA é criado e a resposta lista as
+      hipóteses válidas para o usuário escolher.
     - id_unidade: ID da unidade geradora (opcional)
 
     O documento é criado vazio. Use sei_listar_secoes e sei_editar_secao
@@ -1351,20 +1530,239 @@ async def sei_criar_documento(
     try:
         client = _get_client(ctx)
         id_procedimento = await _resolver_processo(client, processo)
+        serie = str(id_serie).strip()
+        nome_tipo = ""
+        if not serie.isdigit():
+            serie, nome_tipo = await _resolver_tipo_documento(client, serie)
+
+        nivel = _normalizar_nivel(nivel_acesso) or "0"
+        hipotese = ""
+        if nivel in ("1", "2"):
+            # Resolve ANTES de criar: sem hipótese válida, nada é criado.
+            hipotese, escolha = await _resolver_hipotese(client, nivel, hipotese_legal)
+            if escolha:
+                return _json(escolha)
+
+        # A rota de criação não aceita hipótese legal: cria público e, se for o
+        # caso, aplica nível + hipótese em seguida (preservando o resto).
         result = await client.criar_documento_interno(
             id_procedimento=id_procedimento,
-            id_serie=id_serie,
+            id_serie=serie,
             descricao=descricao,
-            nivel_acesso=nivel_acesso,
+            nivel_acesso="0" if nivel in ("1", "2") else nivel,
             id_unidade=id_unidade,
         )
+        if nivel in ("1", "2") and isinstance(result, dict) and result.get("idDocumento"):
+            try:
+                await client.alterar_documento_interno(
+                    id_documento=str(result["idDocumento"]), nivel_acesso=nivel,
+                    id_hipotese_legal=hipotese,
+                )
+                result["nivel_acesso"] = nivel
+                result["hipotese_legal"] = hipotese
+            except Exception as e:
+                result["_aviso"] = (
+                    "O documento foi criado PÚBLICO, mas não foi possível torná-lo "
+                    f"{'restrito' if nivel == '1' else 'sigiloso'}: {e}. Ajuste com "
+                    "sei_alterar_documento_interno antes de inserir conteúdo sensível."
+                )
+        if isinstance(result, dict):
+            result.setdefault("nivel_acesso", nivel)
+            result["nivel_acesso_descricao"] = access_control.ROTULOS.get(
+                str(result["nivel_acesso"]), str(result["nivel_acesso"]))
+            if nome_tipo:
+                result["tipo"] = nome_tipo
         return _json(result)
     except Exception as e:
         return _error(str(e))
 
 
+_RE_TAGS = re.compile(r"<[^>]+>")
+_RE_MARCADOR_MODELO = re.compile(r"@[a-z_]+@")
+_RE_PARAGRAFO = re.compile(r"<p\b[^>]*>.*?</p>", re.S | re.I)
+_INICIO_DESTINATARIO = ("ao senhor", "a senhora", "aos senhores", "as senhoras",
+                        "a sua excelencia", "ao excelentissimo", "a excelentissima",
+                        "ao ilustrissimo", "a ilustrissima", "ao sr", "a sra")
+
+
+def _texto_secao(html_secao: str) -> str:
+    return _normalizar_busca(_RE_TAGS.sub(" ", html_secao))
+
+
+def _papel_secao(secao: dict, conteudo: str) -> str:
+    """Papel de uma seção num modelo de documento do SEI.
+
+    principal | assunto | destinatario | vocativo | outra. Modelos de tipos
+    diferentes usam ids de seção diferentes (Despacho 461–470, Ofício
+    3157–3167 em Roraima), então o papel sai do conteúdo e dos marcadores.
+    """
+    if secao.get("PrincipalSecaoDocumento") == "S":
+        return "principal"
+    bruto = conteudo.lower()
+    texto = _texto_secao(conteudo)
+    if "@vocativo" in bruto:
+        return "vocativo"
+    if "_destinatario@" in bruto or texto.startswith(_INICIO_DESTINATARIO):
+        return "destinatario"
+    if texto.startswith("assunto"):
+        return "assunto"
+    paragrafos = [p for p in _RE_PARAGRAFO.findall(conteudo) if _texto_secao(p)]
+    if len(paragrafos) == 1 and texto.endswith(",") and len(texto) <= 60:
+        return "vocativo"
+    return "outra"
+
+
+def _secoes_editaveis(resultado: dict) -> list[tuple[dict, str]]:
+    saida = []
+    for secao in resultado.get("secoes") or []:
+        if not isinstance(secao, dict):
+            continue
+        if secao.get("DinamicaSecaoDocumento") == "S" or secao.get("somenteLeitura") == "S":
+            continue
+        saida.append((secao, html.unescape(str(secao.get("conteudo") or ""))))
+    return saida
+
+
+def _separar_vocativo(corpo: str) -> tuple[str, str]:
+    """Tira do início do corpo um parágrafo de vocativo ("Senhor Secretário,")."""
+    for paragrafo in _RE_PARAGRAFO.findall(corpo):
+        texto = _texto_secao(paragrafo)
+        if not texto:
+            continue
+        if texto.endswith(",") and len(texto) <= 60:
+            return paragrafo, corpo.replace(paragrafo, "", 1)
+        break
+    return "", corpo
+
+
+async def _resolver_tipo_documento(client: SEIClient, tipo: str) -> tuple[str, str]:
+    """(id_serie, nome) a partir do id ou do nome do tipo de documento."""
+    tipo = str(tipo or "").strip()
+    r = await _tipos_documento(client, filtro="" if tipo.isdigit() else tipo, limit=200)
+    tipos = r.get("tipos") or []
+    if tipo.isdigit():
+        return tipo, next((t.get("nome", "") for t in tipos if str(t.get("id")) == tipo), "")
+    alvo = _normalizar_busca(tipo)
+    exatos = [t for t in tipos if _normalizar_busca(t.get("nome", "")) == alvo]
+    candidatos = exatos or tipos
+    if len(candidatos) == 1:
+        return str(candidatos[0]["id"]), candidatos[0].get("nome", "")
+    raise ValueError(
+        f"Tipo de documento {tipo!r} " + ("não encontrado." if not tipos else "ambíguo: ")
+        + ", ".join(f"{t.get('nome')} (id {t.get('id')})" for t in tipos[:10])
+    )
+
+
 @mcp.tool()
-async def sei_listar_secoes(id_documento: str, ctx: Context = None) -> str:
+async def sei_converter_documento(
+    id_documento: str,
+    tipo_destino: str,
+    descricao: str = "",
+    ctx: Context = None,
+) -> str:
+    """Converte um documento interno em outro tipo (ex.: Despacho → Ofício).
+
+    O SEI não troca o tipo de um documento existente. Esta tool cria, no mesmo
+    processo, um documento do tipo `tipo_destino` e copia:
+    - destinatário, assunto, vocativo e corpo para as seções equivalentes do
+      novo modelo (pelo papel de cada seção, não pelo id);
+    - os metadados: descrição, nível de acesso, hipótese legal, assuntos,
+      interessados, destinatários e observação.
+    Marcadores do modelo novo que ficarem sem conteúdo (ex.: @vocativo_destinatario@)
+    são limpos. O documento ORIGINAL NÃO é excluído (a API do SEI não permite):
+    se não servir mais, exclua-o pela interface do SEI.
+
+    Parâmetros:
+    - id_documento: número SEI ou id interno do documento de origem
+    - tipo_destino: id ou nome do tipo (ex.: "Ofício", "290")
+    - descricao: descrição do novo documento (vazio = a da origem)
+    """
+    try:
+        client = _get_client(ctx)
+        doc_id, _ = await _resolver_documento(client, id_documento)
+        origem_meta = await client.consultar_documento_interno(doc_id)
+        id_proc = str(origem_meta.get("protocolo") or "")
+        if not id_proc:
+            return _error("Não foi possível identificar o processo do documento de origem.")
+        id_serie, nome_tipo = await _resolver_tipo_documento(client, tipo_destino)
+
+        await _ativar_unidade_geradora(client, doc_id)
+        origem_secoes = await client.listar_secao_documento(doc_id)
+
+        nova_descricao = descricao or html.unescape(str(origem_meta.get("descricao") or ""))
+        criado = await client.criar_documento_interno(
+            id_procedimento=id_proc, id_serie=id_serie, descricao=nova_descricao, nivel_acesso="0",
+        )
+        novo_id = str(criado.get("idDocumento") or "")
+        novo_numero = str(criado.get("protocoloDocumentoFormatado") or "")
+        resultado = {
+            "documento_original": {"id": str(doc_id), "nome": html.unescape(str(origem_meta.get("nomeDocumento") or ""))},
+            "novo_documento": {"id": novo_id, "numero_sei": novo_numero, "tipo": nome_tipo},
+        }
+
+        # Conteúdo: por papel da seção
+        por_papel: dict[str, str] = {}
+        nao_copiadas = []
+        for secao, conteudo in _secoes_editaveis(origem_secoes):
+            papel = _papel_secao(secao, conteudo)
+            if not _texto_secao(conteudo):
+                continue
+            if papel in por_papel or papel == "outra":
+                nao_copiadas.append({"idSecaoModelo": secao.get("idSecaoModelo"), "papel": papel})
+                continue
+            por_papel[papel] = conteudo
+
+        destino_secoes = await client.listar_secao_documento(novo_id)
+        papeis_destino = {_papel_secao(s, c) for s, c in _secoes_editaveis(destino_secoes)}
+        if "vocativo" in papeis_destino and "vocativo" not in por_papel and "principal" in por_papel:
+            vocativo, resto = _separar_vocativo(por_papel["principal"])
+            if vocativo:
+                por_papel["vocativo"], por_papel["principal"] = vocativo, resto
+
+        envio, copiadas, limpas = [], [], []
+        for secao, conteudo in _secoes_editaveis(destino_secoes):
+            papel = _papel_secao(secao, conteudo)
+            if papel in por_papel:
+                envio.append({"idSecaoModelo": secao["idSecaoModelo"], "conteudo": por_papel.pop(papel)})
+                copiadas.append(papel)
+            elif _RE_MARCADOR_MODELO.search(conteudo) or "digite aqui" in conteudo.lower():
+                envio.append({"idSecaoModelo": secao["idSecaoModelo"],
+                              "conteudo": '<p class="Texto_Alinhado_Esquerda">&nbsp;</p>'})
+                limpas.append(secao["idSecaoModelo"])
+        nao_copiadas += [{"papel": p} for p in por_papel]  # sem seção equivalente no destino
+
+        if envio:
+            gravado = json.loads(await sei_editar_secao(id_documento=novo_id, secoes=envio, ctx=ctx))
+            if isinstance(gravado, dict) and gravado.get("error"):
+                resultado["erro_conteudo"] = gravado["error"]
+        resultado["secoes_copiadas"] = copiadas
+        if limpas:
+            resultado["marcadores_limpos"] = limpas
+        if nao_copiadas:
+            resultado["nao_copiadas"] = nao_copiadas
+
+        try:
+            await client.copiar_metadados_documento_interno(origem_meta, novo_id, nova_descricao)
+            resultado["metadados_copiados"] = True
+        except Exception as e:
+            resultado["metadados_copiados"] = False
+            resultado["erro_metadados"] = str(e)
+
+        resultado["_aviso"] = (
+            "O documento original não foi excluído (a API do SEI não permite). "
+            "Confira o novo documento e, se o original não servir mais, exclua-o pela interface do SEI."
+        )
+        return _json(resultado)
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool()
+async def sei_listar_secoes(
+    id_documento: str,
+    incluir_dinamicas: bool = False,
+    ctx: Context = None,
+) -> str:
     """Lista as seções editáveis de um documento interno SEI.
 
     Aceita o número SEI (protocoloFormatado, ex: 2943731) OU o id interno — a
@@ -1375,12 +1773,24 @@ async def sei_listar_secoes(id_documento: str, ctx: Context = None) -> str:
 
     Retorna as seções com IDs, conteúdo atual (HTML) e a versão do documento
     (campo ultimaVersaoDocumento), necessária para usar sei_editar_secao.
+
+    Seções dinâmicas (cabeçalho com brasão, título, data, rodapé) são geradas
+    pelo SEI e não editáveis; por padrão vêm sem conteúdo (`conteudo_omitido`),
+    pois o brasão em base64 sozinho passa de 700 KB. `incluir_dinamicas=true`
+    devolve tudo. sei_editar_secao não depende desse conteúdo.
     """
     try:
         client = _get_client(ctx)
         doc_id, _ = await _resolver_documento(client, id_documento)
         result = await client.listar_secao_documento(doc_id)
         if isinstance(result, dict):
+            if not incluir_dinamicas:
+                for secao in result.get("secoes") or []:
+                    if isinstance(secao, dict) and secao.get("DinamicaSecaoDocumento") == "S":
+                        tamanho = len(secao.get("conteudo") or "")
+                        if tamanho:
+                            secao["conteudo"] = ""
+                            secao["conteudo_omitido"] = f"seção dinâmica gerada pelo SEI ({tamanho} caracteres)"
             result["_documento_resolvido"] = await _identidade_documento(client, doc_id)
         return _json(result)
     except Exception as e:
@@ -1392,9 +1802,10 @@ async def sei_gerar_referencia(
     numero_sei: str,
     ctx: Context = None,
 ) -> str:
-    """Gera o HTML de referência (hiperlink dinâmico) para um documento SEI.
+    """Gera o HTML de referência (hiperlink dinâmico) para um documento ou processo SEI.
 
-    Dado um número SEI (ex: 2599818), resolve o id interno e retorna
+    Aceita número SEI de documento (ex: 2599818) ou número de processo
+    (ex: 26101.018680/2026.11). Para documento, resolve o id interno e retorna
     o snippet HTML pronto para inserir no conteúdo de um documento.
 
     O SEI renderiza isso como link clicável na interface web.
@@ -1404,6 +1815,19 @@ async def sei_gerar_referencia(
     """
     try:
         client = _get_client(ctx)
+        numero_sei = numero_sei.strip()
+        if "/" in numero_sei:
+            # Número de PROCESSO: o link usa o id do processo e o número
+            # exatamente como o SEI o formata.
+            alvo = await _vincular_referencias(client, numero_sei, {}, vinculados := [], [])
+            if not vinculados:
+                return _error(f"Processo {numero_sei} não encontrado.")
+            return _json({
+                "numero_processo": vinculados[0]["numero"],
+                "id_procedimento": vinculados[0]["id"],
+                "html": alvo,
+                "uso": f"...Processo SEI n&ordm; {alvo}...",
+            })
         doc_id, _ = await _resolver_documento(client, numero_sei)
         snippet = html_referencia_sei(doc_id, numero_sei)
         return _json({
@@ -1469,6 +1893,148 @@ async def sei_estilos(categoria: str = "", ctx: Context = None) -> str:
         return _error(str(e))
 
 
+# ---------------------------------------------------------------------------
+# Links automáticos para números de processo e de documento citados no texto
+# ---------------------------------------------------------------------------
+# Número de processo: 5 dígitos . 6 dígitos / ano, com dígito após "-" ou "."
+_RE_NUM_PROCESSO = re.compile(r"(?<![\w/.-])(\d{5}\.\d{6}/\d{4}[-.]\d{2})(?![\w/-]|\.\d)")
+# Número SEI de documento só quando citado como tal: "ep.", "SEI nº", "evento nº"…
+_RE_NUM_DOCUMENTO = re.compile(
+    r"((?:\bep\.?|\beps\.?|\bevento(?:\s+n[º°o]\.?)?|\bSEI(?:\s+n[º°o]\.?)?|\bdocumento\s+SEI(?:\s+n[º°o]\.?)?)\s*)(\d{6,9})\b",
+    re.I,
+)
+_RE_TAG_OU_TEXTO = re.compile(r"(<[^>]+>)")
+
+
+def _ancora_sei(id_protocolo: str, texto: str) -> str:
+    return ('<span contenteditable="false" style="text-indent:0;">'
+            f'<a class="ancoraSei" id="lnkSei{id_protocolo}" style="text-indent:0;">{texto}</a></span>')
+
+
+async def _vincular_referencias(client: SEIClient, conteudo: str, cache: dict,
+                                vinculadas: list, nao_resolvidas: list) -> str:
+    """Transforma números de processo e de documento citados em links do SEI.
+
+    Só mexe em TEXTO fora de <a>…</a> (âncoras existentes ficam como estão).
+    Documento só quando o número vem citado ("ep. 24837023", "SEI nº …") e
+    resolvido pelo número SEI direto no banco — nunca tratado como id interno.
+    Processo: o texto do link é o número exatamente como o SEI o formata
+    (o EditorRN descarta a âncora se o texto não bater com o protocolo).
+    """
+    async def processo(numero: str):
+        chave = ("P", numero)
+        if chave not in cache:
+            cache[chave] = None
+            for candidato in _variantes_protocolo(numero):
+                try:
+                    proc = await client.consultar_processo(candidato)
+                except Exception:
+                    continue
+                if proc and proc.get("IdProcedimento"):
+                    cache[chave] = (str(proc["IdProcedimento"]),
+                                    str(proc.get("ProtocoloProcedimentoFormatado") or candidato))
+                    break
+        return cache[chave]
+
+    async def documento(numero: str):
+        chave = ("D", numero)
+        if chave not in cache:
+            cache[chave] = None
+            try:
+                doc = await client.consultar_documento_interno_formatado(numero)
+                if doc and doc.get("idDocumento"):
+                    cache[chave] = (str(doc["idDocumento"]), numero)
+            except Exception:
+                pass
+        return cache[chave]
+
+    partes = _RE_TAG_OU_TEXTO.split(conteudo)
+    dentro_de_a = 0
+    for i, parte in enumerate(partes):
+        if parte.startswith("<"):
+            nome = parte[1:].lstrip("/").split()[0].rstrip(">").lower() if len(parte) > 2 else ""
+            if nome == "a":
+                dentro_de_a += -1 if parte.startswith("</") else (0 if parte.endswith("/>") else 1)
+                dentro_de_a = max(dentro_de_a, 0)
+            continue
+        if dentro_de_a or not parte.strip():
+            continue
+
+        novo = parte
+        for m in list(_RE_NUM_PROCESSO.finditer(parte))[::-1]:
+            alvo = await processo(m.group(1))
+            if alvo:
+                novo = novo[:m.start(1)] + _ancora_sei(alvo[0], alvo[1]) + novo[m.end(1):]
+                vinculadas.append({"tipo": "processo", "numero": alvo[1], "id": alvo[0]})
+            else:
+                nao_resolvidas.append(m.group(1))
+        # documentos: reaplica sobre o texto já alterado, pulando as âncoras novas
+        pedacos = _RE_TAG_OU_TEXTO.split(novo)
+        dentro = 0
+        for j, pedaco in enumerate(pedacos):
+            if pedaco.startswith("<"):
+                if pedaco.lower().startswith("<a"):
+                    dentro += 1
+                elif pedaco.lower().startswith("</a"):
+                    dentro = max(dentro - 1, 0)
+                continue
+            if dentro:
+                continue
+            for m in list(_RE_NUM_DOCUMENTO.finditer(pedaco))[::-1]:
+                alvo = await documento(m.group(2))
+                if alvo:
+                    pedaco = pedaco[:m.start(2)] + _ancora_sei(alvo[0], alvo[1]) + pedaco[m.end(2):]
+                    vinculadas.append({"tipo": "documento", "numero": alvo[1], "id": alvo[0]})
+                else:
+                    nao_resolvidas.append(m.group(2))
+            pedacos[j] = pedaco
+        partes[i] = "".join(pedacos)
+    return "".join(partes)
+
+
+async def _erro_documento_em_bloco(ctx, id_documento: str, erro: Exception) -> str:
+    """Erro de escrita com contexto quando o documento está em bloco disponibilizado.
+
+    O SEI só diz "Documento disponibilizado em bloco de assinatura". Aqui se
+    acrescenta QUAL bloco, para quem foi disponibilizado e o caminho para
+    editar — que tira o documento da fila de quem vai assinar, então é decisão
+    do usuário, não do agente.
+    """
+    msg = str(erro)
+    if "bloco de assinatura" not in msg.lower():
+        return _error(msg)
+    blocos = []
+    try:
+        client = _get_client(ctx)
+        doc_id, _ = await _resolver_documento(client, id_documento)
+        dados = await client.listar_blocos_documento(doc_id)
+        ids = dados.get("blocos") if isinstance(dados, dict) else [b.get("id") for b in dados or []]
+        for id_bloco in ids or []:
+            info = {"id": str(id_bloco)}
+            try:
+                r = await client.pesquisar_blocos_assinatura(id_bloco=str(id_bloco), limit=1)
+                if r.get("blocos"):
+                    resumo = _bloco_assinatura_resumido(r["blocos"][0])
+                    info.update({k: resumo[k] for k in
+                                 ("descricao", "estado_descricao", "unidade", "disponibilizado_para")})
+            except Exception:
+                pass
+            blocos.append(info)
+    except Exception:
+        logger.debug("Não foi possível detalhar o bloco do documento", exc_info=True)
+    return _json({
+        "error": msg,
+        "erro_origem": "documento_em_bloco_de_assinatura",
+        "blocos": blocos,
+        "como_editar": (
+            "Nada foi alterado. Para editar: (1) sei_cancelar_disponibilizacao_bloco — o "
+            "documento sai temporariamente da fila de quem vai assinar; (2) faça a edição; "
+            "(3) sei_disponibilizar_bloco_assinatura para devolvê-lo. Confirme com o "
+            "usuário antes, pois afeta quem está com o bloco para assinar."
+        ),
+    })
+
+
 @mcp.tool()
 async def sei_editar_secao(
     id_documento: str,
@@ -1476,6 +2042,7 @@ async def sei_editar_secao(
     versao: str = "",
     dry_run: bool = False,
     validar_referencias: bool = True,
+    vincular_referencias: bool = True,
     ctx: Context = None,
 ) -> str:
     """Altera o conteúdo de seções editáveis de um documento interno SEI.
@@ -1491,6 +2058,11 @@ async def sei_editar_secao(
     - dry_run: NÃO grava nada; devolve o payload exato que seria enviado
       (todas as seções, já normalizadas, com tamanhos em bytes). Use para
       inspecionar/isolar um problema numa chamada só, em vez de tentativa e erro.
+    - vincular_referencias (padrão true): números de processo
+      (ex.: 26101.018680/2026.11) e de documento citados como "ep. 24837023" ou
+      "SEI nº 24837023" viram links clicáveis do SEI. Só o texto fora de links
+      existentes é tocado; número não encontrado fica como texto e aparece em
+      `_referencias_sem_link`.
     - validar_referencias: confere se alguma âncora `id="lnkSeiNNNN"` está usando
       número SEI em vez do id interno (link morto). Avisos vão em `_avisos`.
 
@@ -1535,6 +2107,16 @@ async def sei_editar_secao(
             if modelo:
                 alteracoes[modelo] = s.get("conteudo", "")
 
+        # Números de processo e documentos citados no texto viram links do SEI
+        vinculadas: list[dict] = []
+        nao_resolvidas: list[str] = []
+        if vincular_referencias:
+            cache_refs: dict = {}
+            for modelo, conteudo_novo in list(alteracoes.items()):
+                alteracoes[modelo] = await _vincular_referencias(
+                    client, conteudo_novo, cache_refs, vinculadas, nao_resolvidas,
+                )
+
         # Montar payload completo com TODAS as seções (o SEI recusa lista parcial:
         # EditorRN compara a contagem com a do banco e lança "Conteúdo do documento
         # incompleto"). As seções dinâmicas, porém, vão VAZIAS: o SEI as reconstrói
@@ -1566,6 +2148,7 @@ async def sei_editar_secao(
             # Normaliza entidades em TODAS as seções — inclusive nas relidas do
             # próprio SEI, que é onde elas nascem e se acumulam.
             conteudo = normalizar_entidades_html(conteudo)
+            conteudo = corrigir_classe_ancora_sei(conteudo)
 
             secoes_enviar.append({
                 "id": str(sid),
@@ -1717,11 +2300,15 @@ async def sei_editar_secao(
             out["_waf_contornado"] = waf_info
         if regeneradas:
             out["_secoes_regeneradas_pelo_sei"] = sorted(regeneradas)
+        if vinculadas:
+            out["_referencias_vinculadas"] = vinculadas
+        if nao_resolvidas:
+            out["_referencias_sem_link"] = sorted(set(nao_resolvidas))
         if avisos:
             out["_avisos"] = avisos
         return _json(out)
     except Exception as e:
-        return _error(str(e))
+        return await _erro_documento_em_bloco(ctx, id_documento, e)
 
 
 # ---------------------------------------------------------------------------
@@ -2470,6 +3057,91 @@ async def _pedir_cargo(client: SEIClient) -> str:
     })
 
 
+async def _resolver_cargo(client: SEIClient, cargo: str) -> tuple[str, str | None]:
+    """Devolve (nome_do_cargo_no_SEI, None) ou ("", resposta_para_escolher).
+
+    O SEI assina pelo NOME exato do cargo. Aceita o id da lista (ex.: "7376"),
+    o nome exato ou parte dele (sem acento, palavras em qualquer ordem). Nome
+    exato tem precedência ("Diretor do …" × "Diretora do …"). Se a lista não
+    puder ser lida, segue com o texto informado, como antes.
+    """
+    try:
+        resp = await client._request("GET", "/assinante/listar")
+        cargos = [c for c in (resp.json().get("data") or []) if isinstance(c, dict)]
+    except Exception:
+        return cargo, None
+    if not cargos:
+        return cargo, None
+
+    def nome(c):
+        return html.unescape(str(c.get("nome") or ""))
+
+    texto = str(cargo).strip()
+    if texto.isdigit():
+        por_id = [c for c in cargos if str(c.get("id") or "") == texto]
+        if len(por_id) == 1:
+            return nome(por_id[0]), None
+    alvo = _normalizar_busca(texto)
+    exatos = [c for c in cargos if _normalizar_busca(nome(c)) == alvo]
+    if len(exatos) == 1:
+        return nome(exatos[0]), None
+    termos = alvo.split()
+    parecidos = [c for c in cargos if termos and all(t in _normalizar_busca(nome(c)) for t in termos)]
+    if len(parecidos) == 1:
+        return nome(parecidos[0]), None
+    return "", _json({
+        "error": (f"Nenhum cargo corresponde a {texto!r} na unidade atual." if not parecidos
+                  else f"Mais de um cargo corresponde a {texto!r}."),
+        "cargos_disponiveis": parecidos or cargos,
+        "dica": "Nada foi assinado. Informe o `id` ou o nome exato do cargo em `cargo`.",
+    })
+
+
+async def _ativar_unidade_geradora(client: SEIClient, doc_id: str) -> str | None:
+    """Ativa a unidade geradora do documento, se o usuário tiver acesso a ela.
+
+    O SEI valida cargo e permissão contra a unidade ativa da sessão. Ativar a
+    unidade geradora evita o erro "cargo não associado" quando o usuário está
+    lotado em mais de uma unidade. É melhor-esforço: se o documento for de
+    outra unidade (ex.: recebido para assinatura), ou se alguma consulta
+    falhar, nada é trocado e o próprio SEI decide sobre a assinatura.
+
+    Retorna o id da unidade ativada, ou None.
+    """
+    try:
+        meta = await client.consultar_documento_interno(doc_id)
+        id_procedimento = str(meta.get("protocolo") or meta.get("idProcedimento") or "").strip()
+        if not id_procedimento:
+            return None
+
+        dados = await client.listar_documentos_todos(id_procedimento)
+        id_unidade = ""
+        for item in dados.get("documentos", []):
+            if not isinstance(item, dict):
+                continue
+            atrib = item.get("atributos") if isinstance(item.get("atributos"), dict) else {}
+            id_item = str(item.get("id") or atrib.get("idProtocolo") or "").strip()
+            if id_item == str(doc_id).strip():
+                id_unidade = str(atrib.get("idUnidade") or "").strip()
+                break
+        if not id_unidade:
+            return None
+
+        unidades = await client.listar_unidades_usuario()
+        permitidas = {
+            str(u.get("id") or u.get("idUnidade") or "").strip()
+            for u in unidades if isinstance(u, dict)
+        }
+        if id_unidade not in permitidas:
+            return None
+
+        await client.trocar_unidade(id_unidade)
+        return id_unidade
+    except Exception:
+        logger.debug("Não foi possível ativar a unidade geradora de %s", doc_id, exc_info=True)
+        return None
+
+
 @mcp.tool()
 async def sei_assinar_documento(
     id_documento: str,
@@ -2509,32 +3181,98 @@ async def sei_assinar_documento(
         if not cargo:
             return await _pedir_cargo(client)
 
-        # Garante que a autenticação rodou e captura IdUsuario da sessão
+        # Identidade do assinante: IdUsuario e IdOrgao vêm do loginData da
+        # MESMA autenticação que gerou o token (o AssinaturaRN do SEI exige os
+        # dois). Não se pesquisa identidade em /usuario/listar.
         await client._get_headers()
-        id_usuario = client._id_usuario or ""
+        if not client._id_usuario:
+            await client.autenticar()
+        id_usuario = str(client._id_usuario or "").strip()
+        id_orgao_usuario = str(client._id_orgao_usuario or client._orgao or "").strip()
 
-        # Fallback: procurar via /usuario/listar caso loginData não traga o id
         if not id_usuario:
-            try:
-                result = await client.listar_usuarios(filtro=login, apenas_unidade=False)
-                for u in result.get("usuarios", []):
-                    if u.get("sigla", "").lower() == login.lower():
-                        id_usuario = str(u.get("id_usuario") or "")
-                        break
-            except Exception:
-                pass
+            return _json({
+                "error": "Assinatura não enviada: a autenticação do SEI não "
+                         "informou o IdUsuario (loginData)."
+            })
+        if not id_orgao_usuario:
+            return _json({
+                "error": "Assinatura não enviada: órgão do usuário não identificado."
+            })
+
+        unidade_ativada = await _ativar_unidade_geradora(client, doc_id)
+
+        cargo, escolha = await _resolver_cargo(client, cargo)
+        if escolha:
+            return escolha
 
         result = await client.assinar_documento(
             id_documento=doc_id,
             login=login,
             senha=senha,
             cargo=cargo,
-            orgao=orgao,
+            orgao=orgao or id_orgao_usuario,
             id_usuario=id_usuario,
         )
+        if isinstance(result, dict) and unidade_ativada:
+            result.setdefault("_unidade_ativada", unidade_ativada)
         return _json(result)
     except Exception as e:
         return _error(str(e))
+
+
+async def _tipos_documento(client: SEIClient, filtro: str = "", favoritos: str = "",
+                           aplicabilidade: str = "", limit: int = 50, pagina: int = 0) -> dict:
+    """Busca de tipos de documento (nativa + varredura sem acento). Ver a tool."""
+    result = await client.pesquisar_tipos_documento(
+        filtro=filtro,
+        favoritos=favoritos,
+        aplicabilidade=aplicabilidade,
+        limit=limit,
+        start=pagina,
+    )
+    termos = _normalizar_busca(filtro).split()
+    if not termos or pagina:
+        return result
+
+    # A busca do SEI é por substring exata e sensível a acento ("Oficio"
+    # não acha "Ofício"). Completa com a lista inteira comparada
+    # normalizada — lida uma vez e mantida no cache do cliente (1 h).
+    chave = f"tipos_documento:{favoritos}:{aplicabilidade}"
+    todos = client._cache_get(chave)
+    if todos is None:
+        todos, ids = [], set()
+        for pg in range(10):
+            r = await client.pesquisar_tipos_documento(
+                favoritos=favoritos, aplicabilidade=aplicabilidade, limit=500, start=pg
+            )
+            itens = r.get("tipos") or []
+            novos = [t for t in itens if str(t.get("id")) not in ids]
+            ids.update(str(t.get("id")) for t in novos)
+            todos.extend(novos)
+            if len(itens) < 500 or not novos:
+                break
+        client._cache_set(chave, todos)
+
+    vistos = {str(t.get("id")) for t in result.get("tipos") or []}
+    extras = [
+        t for t in todos
+        if str(t.get("id")) not in vistos
+        and all(x in _normalizar_busca(t.get("nome", "")) for x in termos)
+    ]
+    tipos, vistos = [], set()
+    for t in list(result.get("tipos") or []) + extras:
+        ident = str(t.get("id"))
+        if ident not in vistos and all(x in _normalizar_busca(t.get("nome", "")) for x in termos):
+            vistos.add(ident)
+            tipos.append(t)
+    return ({
+        "tipos": tipos[:limit],
+        "pagina_atual": 0,
+        "itens_pagina": min(len(tipos), limit),
+        "total_itens": len(tipos),
+        "tem_proxima": len(tipos) > limit,
+    })
 
 
 @mcp.tool()
@@ -2555,18 +3293,14 @@ async def sei_pesquisar_tipos_documento(
     - limit: quantidade por página
     - pagina: número da página (0=primeira)
 
+    O filtro ignora acentos e maiúsculas e aceita as palavras em qualquer
+    ordem ("oficio circular" encontra "Ofício-Circular").
+
     Use o 'id' retornado como id_serie em sei_criar_documento.
     """
     try:
         client = _get_client(ctx)
-        result = await client.pesquisar_tipos_documento(
-            filtro=filtro,
-            favoritos=favoritos,
-            aplicabilidade=aplicabilidade,
-            limit=limit,
-            start=pagina,
-        )
-        return _json(result)
+        return _json(await _tipos_documento(client, filtro, favoritos, aplicabilidade, limit, pagina))
     except Exception as e:
         return _error(str(e))
 
@@ -2753,7 +3487,11 @@ async def sei_listar_unidades_processo(
     processo: str,
     ctx: Context = None,
 ) -> str:
-    """Lista as unidades onde o processo está aberto."""
+    """Lista as unidades onde o processo está aberto e a quem está atribuído.
+
+    Aceita protocolo formatado ou IdProcedimento. Em processo sigiloso, o SEI
+    informa o usuário com quem está aberto em vez da atribuição.
+    """
     try:
         client = _get_client(ctx)
         id_proc = await _resolver_processo(client, processo)
@@ -2801,6 +3539,7 @@ async def sei_listar_assinaturas(
     """Lista as assinaturas de um documento."""
     try:
         client = _get_client(ctx)
+        id_documento, _ = await _resolver_documento(client, id_documento)
         result = await client.listar_assinaturas(id_documento)
         return _json(result)
     except Exception as e:
@@ -3005,6 +3744,9 @@ async def sei_assinar_bloco(
         senha = client._senha
         if not cargo:
             return await _pedir_cargo(client)
+        cargo, escolha = await _resolver_cargo(client, cargo)
+        if escolha:
+            return escolha
         result = await client.assinar_bloco(
             id_bloco=id_bloco, login=login, senha=senha, cargo=cargo,
         )
@@ -3027,7 +3769,7 @@ async def sei_assinar_documentos_bloco(
     devolve a lista de cargos disponíveis, para o usuário escolher. O cargo não
     fica guardado entre chamadas.
 
-    - documentos: ID(s) de documento(s) separados por vírgula
+    - documentos: número(s) SEI ou id(s) interno(s), separados por vírgula
     - cargo: cargo/função — OBRIGATÓRIO (se omitido, lista opções disponíveis)
     """
     try:
@@ -3036,6 +3778,10 @@ async def sei_assinar_documentos_bloco(
         senha = client._senha
         if not cargo:
             return await _pedir_cargo(client)
+        cargo, escolha = await _resolver_cargo(client, cargo)
+        if escolha:
+            return escolha
+        documentos = await _resolver_documentos(client, documentos)
         result = await client.assinar_documentos_bloco(
             login=login, senha=senha, cargo=cargo, documentos=documentos,
         )
@@ -3047,6 +3793,59 @@ async def sei_assinar_documentos_bloco(
 # ---------------------------------------------------------------------------
 # Tools de marcador
 # ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+async def sei_alterar_marcador(
+    marcador: str,
+    novo_nome: str = "",
+    id_cor: str = "",
+    ctx: Context = None,
+) -> str:
+    """Renomeia e/ou troca a cor de um marcador da unidade atual.
+
+    A mudança vale para toda a unidade e para todos os processos que já usam o marcador.
+
+    - marcador: id ou nome atual (sem acento/maiúsculas importarem; tem de ser único)
+    - novo_nome: novo nome (vazio = mantém o atual)
+    - id_cor: id da cor (vazio = mantém a atual; cores em sei_criar_marcador sem id_cor)
+
+    Não renomeia para um nome que outro marcador da unidade já usa.
+    """
+    try:
+        client = _get_client(ctx)
+        dados = await client.pesquisar_marcadores(limit=200)
+        marcadores = dados.get("marcadores", [])
+        alvo_txt = _normalizar_busca(marcador)
+        alvo = [m for m in marcadores if str(m.get("id")) == str(marcador).strip()] \
+            or [m for m in marcadores if _normalizar_busca(m.get("nome", "")) == alvo_txt]
+        if len(alvo) != 1:
+            return _json({
+                "error": ("Marcador não encontrado." if not alvo else "Mais de um marcador com esse nome.")
+                + " Nada foi alterado.",
+                "marcadores_disponiveis": [{"id": m.get("id"), "nome": m.get("nome")} for m in marcadores],
+            })
+        atual = alvo[0]
+        nome = (novo_nome or "").strip() or atual.get("nome", "")
+        cor = (id_cor or "").strip() or str(atual.get("idCor", ""))
+        if not novo_nome and not id_cor:
+            return _error("Informe novo_nome e/ou id_cor. Nada foi alterado.")
+        repetido = [m for m in marcadores if str(m.get("id")) != str(atual.get("id"))
+                    and _normalizar_busca(m.get("nome", "")) == _normalizar_busca(nome)]
+        if repetido:
+            return _json({
+                "error": f"Já existe o marcador '{repetido[0].get('nome')}' (id {repetido[0].get('id')}). "
+                         "Nada foi alterado.",
+            })
+        await client.alterar_marcador(str(atual["id"]), nome, cor)
+        return _json({
+            "mensagem": "Marcador alterado.",
+            "id": atual.get("id"),
+            "antes": {"nome": atual.get("nome"), "idCor": atual.get("idCor")},
+            "depois": {"nome": nome, "idCor": cor},
+        })
+    except Exception as e:
+        return _error(str(e))
 
 
 @mcp.tool()
@@ -3356,10 +4155,11 @@ async def sei_incluir_documento_bloco_assinatura(
     """Inclui documento(s) em um bloco de assinatura.
 
     - id_bloco: ID do bloco de assinatura
-    - documentos: ID(s) de documento(s) separados por vírgula
+    - documentos: número(s) SEI ou id(s) interno(s), separados por vírgula
     """
     try:
         client = _get_client(ctx)
+        documentos = await _resolver_documentos(client, documentos)
         result = await client.incluir_documento_bloco_assinatura(id_bloco, documentos)
         return _json(result)
     except Exception as e:
@@ -3403,14 +4203,28 @@ async def sei_cancelar_disponibilizacao_bloco(
 @mcp.tool()
 async def sei_pesquisar_blocos_assinatura(
     filtro: str = "",
+    estado: str = "",
     limit: int = 50,
     ctx: Context = None,
 ) -> str:
-    """Pesquisa blocos de assinatura existentes."""
+    """Pesquisa blocos de assinatura pelo nome (descrição).
+
+    Inclui os blocos da unidade atual e os disponibilizados a ela por outras
+    unidades. A busca ignora acentos e maiúsculas e aceita as palavras em
+    qualquer ordem. Sem `filtro`, lista os mais recentes.
+
+    Parâmetros:
+    - filtro: palavras do nome do bloco (vazio = todos)
+    - estado: códigos separados por vírgula — A=Aberto, D=Disponibilizado,
+      R=Retornado, C=Concluído, B=Recebido
+    - limit: máximo de blocos devolvidos (padrão 50)
+
+    Use o `id` em sei_listar_documentos_bloco_assinatura e sei_assinar_bloco.
+    """
     try:
         client = _get_client(ctx)
-        result = await client.pesquisar_blocos_assinatura(filtro=filtro, limit=limit)
-        return _json(result)
+        return _json(await _pesquisar_blocos(
+            client.pesquisar_blocos_assinatura, _bloco_assinatura_resumido, filtro, estado, limit))
     except Exception as e:
         return _error(str(e))
 
@@ -3582,6 +4396,71 @@ async def sei_pesquisar_textos_padrao(
 
 
 @mcp.tool()
+async def sei_consultar_documento_interno(
+    id_documento: str,
+    ctx: Context = None,
+) -> str:
+    """Consulta metadados de um documento interno (gerado no SEI).
+
+    Aceita o número SEI (protocoloFormatado) ou o id interno. Retorna tipo,
+    número, descrição, nível de acesso, hipótese legal, data de elaboração,
+    observação, assuntos, interessados e destinatários — o que a tela
+    "Consultar/Alterar Documento" mostra. Não traz o texto: para isso use
+    sei_ler_documento.
+
+    Quando o documento é restrito ou sigiloso, a resposta inclui o campo
+    `_aviso_acesso` — aviso INFORMATIVO de privacidade, não erro de permissão.
+    """
+    try:
+        client = _get_client(ctx)
+        doc_id, _ = await _resolver_documento(client, id_documento)
+        bruto = await client.consultar_documento_interno(doc_id)
+
+        def nomes(itens):
+            saida = []
+            for item in itens or []:
+                if isinstance(item, dict):
+                    saida.append({
+                        "id": str(item.get("id") or ""),
+                        "nome": html.unescape(str(item.get("nomeformatado") or item.get("nome")
+                                                  or item.get("descricao") or "")),
+                        **({"codigo": item["codigoestruturadoformatado"]}
+                           if item.get("codigoestruturadoformatado") else {}),
+                    })
+            return saida
+
+        nivel = str(bruto.get("nivelAcesso") or "")
+        result = {
+            "id_documento": str(bruto.get("idDocumento") or doc_id),
+            "nome": html.unescape(str(bruto.get("nomeDocumento") or "")),
+            "id_procedimento": str(bruto.get("protocolo") or ""),
+            "tipo": html.unescape(str(bruto.get("nomeSerie") or "")),
+            "id_serie": str(bruto.get("idSerie") or ""),
+            "numero": bruto.get("numero"),
+            "descricao": html.unescape(str(bruto.get("descricao") or "")),
+            "data_elaboracao": bruto.get("dataElaboracao"),
+            "nivel_acesso": nivel,
+            "nivel_acesso_descricao": access_control.ROTULOS.get(nivel, nivel),
+            "hipotese_legal": bruto.get("nomeHipoteseLegal"),
+            "base_legal": bruto.get("baseLegal"),
+            "observacao": bruto.get("observacao"),
+            "observacoes_outras_unidades": bruto.get("observacoesUnidades") or [],
+            "assuntos": nomes(bruto.get("assuntos")),
+            "interessados": nomes(bruto.get("interessados")),
+            "destinatarios": nomes(bruto.get("destinatarios")),
+        }
+        n, hipotese = access_control.extrair_nivel(bruto)
+        if access_control.precisa_disclaimer(n):
+            result["_aviso_acesso"] = access_control.construir_disclaimer_acompanhante(
+                n, hipotese,
+                alvo={"tipo": "documento", "id": str(doc_id), "tipo_documento": "I"},
+            )
+        return _json(result)
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool()
 async def sei_consultar_documento_externo(
     id_documento: str,
     ctx: Context = None,
@@ -3643,6 +4522,105 @@ async def sei_consultar_documento_externo(
         return _error(str(e))
 
 
+_NIVEIS_ACESSO = {
+    "0": "0", "publico": "0", "público": "0",
+    "1": "1", "restrito": "1",
+    "2": "2", "sigiloso": "2",
+}
+
+
+def _normalizar_nivel(nivel: str) -> str:
+    """Aceita 0/1/2 ou publico/restrito/sigiloso. Vazio = manter."""
+    bruto = str(nivel or "").strip().lower()
+    if not bruto:
+        return ""
+    if bruto not in _NIVEIS_ACESSO and _normalizar_busca(bruto) not in _NIVEIS_ACESSO:
+        raise ValueError(
+            f"Nível de acesso inválido: {nivel!r}. Use publico (0), restrito (1) ou sigiloso (2)."
+        )
+    return _NIVEIS_ACESSO.get(bruto) or _NIVEIS_ACESSO[_normalizar_busca(bruto)]
+
+
+async def _resolver_hipotese(client: SEIClient, nivel: str, hipotese: str) -> tuple[str, dict | None]:
+    """Devolve (id_hipotese, None) ou ("", resposta_para_o_usuario_escolher).
+
+    Restrito e sigiloso exigem hipótese legal. Aceita o id ou parte do nome
+    (sem acento, palavras em qualquer ordem). Sem hipótese, ou com nome
+    ambíguo, nada é alterado: devolve as opções válidas para o nível.
+    """
+    hipotese = str(hipotese or "").strip()
+    if hipotese.isdigit():
+        return hipotese, None
+
+    r = await client.pesquisar_hipoteses_legais(limit=300, nivel_acesso=nivel)
+    opcoes = [
+        {"id": str(h.get("id")), "nome": html.unescape(str(h.get("nome") or "")),
+         "base_legal": html.unescape(str(h.get("baselegal") or ""))}
+        for h in r.get("hipoteses") or [] if isinstance(h, dict)
+    ]
+    rotulo = "restrito" if nivel == "1" else "sigiloso"
+    if hipotese:
+        alvo = _normalizar_busca(hipotese)
+        # Nome exato tem precedência: no SEI de Roraima, "Acesso à Informação"
+        # (id 18) e "Acesso à Informações" (id 22) se contêm mutuamente.
+        exatas = [o for o in opcoes if _normalizar_busca(o["nome"]).rstrip(".") == alvo.rstrip(".")]
+        if len(exatas) == 1:
+            return exatas[0]["id"], None
+        termos = alvo.split()
+        achadas = [
+            o for o in opcoes
+            if all(t in _normalizar_busca(f"{o['nome']} {o['base_legal']}") for t in termos)
+        ]
+        if len(achadas) == 1:
+            return achadas[0]["id"], None
+        return "", {
+            "error": (f"Nenhuma hipótese legal corresponde a {hipotese!r}." if not achadas
+                      else f"Mais de uma hipótese legal corresponde a {hipotese!r}."),
+            "hipoteses_disponiveis": achadas or opcoes,
+            "dica": "Nada foi alterado. Informe o `id` da hipótese escolhida em `hipotese_legal`.",
+        }
+    return "", {
+        "error": f"Para tornar o documento {rotulo}, o SEI exige uma hipótese legal.",
+        "hipoteses_disponiveis": opcoes,
+        "dica": "Nada foi alterado. A hipótese é escolha do usuário: repita a chamada "
+                "com o `id` (ou o nome) em `hipotese_legal`.",
+    }
+
+
+async def _alterar_nivel_documento(client, id_documento, descricao, nivel_acesso,
+                                   hipotese_legal, externo: bool, **extra) -> str:
+    """Fluxo comum de sei_alterar_documento_interno/_externo."""
+    doc_id, _ = await _resolver_documento(client, id_documento)
+    nivel = _normalizar_nivel(nivel_acesso)
+    hipotese = str(hipotese_legal or "").strip()
+    if nivel in ("1", "2") or (hipotese and not hipotese.isdigit()):
+        if not nivel:
+            atual = await (client.consultar_documento_externo(doc_id) if externo
+                           else client.consultar_documento_interno(doc_id))
+            nivel = str(atual.get("nivelAcesso") or "")
+        if nivel in ("1", "2"):
+            hipotese, escolha = await _resolver_hipotese(client, nivel, hipotese)
+            if escolha:
+                return _json(escolha)
+    # Como na assinatura: o SEI só altera documento de processo aberto na
+    # unidade ativa. Ativa a unidade geradora se o usuário tiver acesso a ela
+    # (melhor-esforço; sem acesso, o próprio SEI explica a recusa).
+    unidade_ativada = None if externo else await _ativar_unidade_geradora(client, doc_id)
+    metodo = client.alterar_documento_externo if externo else client.alterar_documento_interno
+    result = await metodo(
+        id_documento=doc_id, descricao=descricao, nivel_acesso=nivel,
+        id_hipotese_legal=hipotese, **extra,
+    )
+    if isinstance(result, dict) and unidade_ativada:
+        result["_unidade_ativada"] = unidade_ativada
+    if isinstance(result, dict) and nivel:
+        result["nivel_acesso"] = nivel
+        result["nivel_acesso_descricao"] = access_control.ROTULOS.get(nivel, nivel)
+        if hipotese:
+            result["hipotese_legal"] = hipotese
+    return _json(result)
+
+
 @mcp.tool()
 async def sei_alterar_documento_interno(
     id_documento: str,
@@ -3653,26 +4631,28 @@ async def sei_alterar_documento_interno(
 ) -> str:
     """Altera metadados de um documento interno (não o conteúdo HTML).
 
-    Para alterar o conteúdo, use sei_editar_secao.
-    - id_documento: ID interno do documento
-    - descricao: nova descrição
-    - nivel_acesso: 0=público, 1=restrito, 2=sigiloso
-    - hipotese_legal: ID da hipótese (obrigatório se restrito/sigiloso)
+    Para alterar o conteúdo, use sei_editar_secao. Só os campos informados
+    mudam: os demais (descrição, nível de acesso, assuntos, interessados,
+    destinatários, observação) são lidos do documento e reenviados, pois o
+    SEI apagaria o que não viesse na alteração.
+    - id_documento: número SEI ou id interno do documento
+    - descricao: nova descrição (vazio = mantém a atual)
+    - nivel_acesso: publico, restrito ou sigiloso (ou 0, 1, 2); vazio = mantém
+    - hipotese_legal: id ou parte do nome da hipótese (ex.: "informação pessoal").
+      Obrigatória para restrito/sigiloso: sem ela, ou se o nome for ambíguo,
+      nada é alterado e a resposta lista as hipóteses válidas para o nível,
+      para o usuário escolher. Ao tornar público, a hipótese é removida.
 
     Disponível desde mod-wssei 2.0.0 (SEI 4.0.x).
     Se falhar com erro inesperado, use sei_versao para verificar a versão instalada.
     """
     try:
         client = _get_client(ctx)
-        result = await client.alterar_documento_interno(
-            id_documento=id_documento,
-            descricao=descricao,
-            nivel_acesso=nivel_acesso,
-            id_hipotese_legal=hipotese_legal,
+        return await _alterar_nivel_documento(
+            client, id_documento, descricao, nivel_acesso, hipotese_legal, externo=False,
         )
-        return _json(result)
     except Exception as e:
-        return _error(str(e))
+        return await _erro_documento_em_bloco(ctx, id_documento, e)
 
 
 @mcp.tool()
@@ -3688,10 +4668,17 @@ async def sei_alterar_documento_externo(
 ) -> str:
     """Altera metadados de um documento externo (e opcionalmente substitui o arquivo).
 
-    - id_documento: ID interno do documento
-    - descricao: nova descrição
-    - nivel_acesso: 0=público, 1=restrito, 2=sigiloso
-    - hipotese_legal: ID da hipótese (obrigatório se restrito/sigiloso)
+    Só os campos informados mudam: os demais (descrição, nível de acesso,
+    número, tipo, data de elaboração, remetente, assuntos, interessados,
+    destinatários, observação) são lidos do documento e reenviados, pois o
+    SEI apagaria o que não viesse na alteração.
+    - id_documento: número SEI ou id interno do documento
+    - descricao: nova descrição (vazio = mantém a atual)
+    - nivel_acesso: publico, restrito ou sigiloso (ou 0, 1, 2); vazio = mantém
+    - hipotese_legal: id ou parte do nome da hipótese (ex.: "informação pessoal").
+      Obrigatória para restrito/sigiloso: sem ela, ou se o nome for ambíguo,
+      nada é alterado e a resposta lista as hipóteses válidas para o nível,
+      para o usuário escolher. Ao tornar público, a hipótese é removida.
     - arquivo_base64 + nome_arquivo: novo arquivo para substituir (opcional)
     - arquivo_path: caminho de novo arquivo NO SERVIDOR do MCP (opcional; só
       no modo local/stdio — desabilitado no servidor remoto)
@@ -3712,18 +4699,12 @@ async def sei_alterar_documento_externo(
                 return _error(erro)
 
         client = _get_client(ctx)
-        result = await client.alterar_documento_externo(
-            id_documento=id_documento,
-            descricao=descricao,
-            nivel_acesso=nivel_acesso,
-            id_hipotese_legal=hipotese_legal,
-            arquivo_path=arquivo_path,
-            arquivo_bytes=conteudo,
-            nome_arquivo=nome_arquivo,
+        return await _alterar_nivel_documento(
+            client, id_documento, descricao, nivel_acesso, hipotese_legal, externo=True,
+            arquivo_path=arquivo_path, arquivo_bytes=conteudo, nome_arquivo=nome_arquivo,
         )
-        return _json(result)
     except Exception as e:
-        return _error(str(e))
+        return await _erro_documento_em_bloco(ctx, id_documento, e)
 
 
 @mcp.tool()
@@ -3781,6 +4762,7 @@ async def sei_listar_blocos_documento(
     """
     try:
         client = _get_client(ctx)
+        id_documento, _ = await _resolver_documento(client, id_documento)
         result = await client.listar_blocos_documento(id_documento)
         return _json(result)
     except Exception as e:
@@ -4290,6 +5272,740 @@ async def sei_historico_marcador_processo(
 # -- Bloco Interno: operações adicionais --
 
 
+_ESTADOS_BLOCO = {
+    "A": "Aberto",
+    "D": "Disponibilizado",
+    "R": "Retornado",
+    "C": "Concluído",
+    "B": "Recebido",
+}
+_MAX_PAGINAS_BLOCOS = 20
+_TAM_PAGINA_BLOCOS = 100
+
+
+def _normalizar_busca(texto: str) -> str:
+    """Minúsculas, sem acento e com espaços simples — para comparar nomes.
+
+    Repara antes o texto gravado com acento corrompido ("AdministraÃ§Ã£o",
+    UTF-8 lido como Latin-1), comum em blocos criados antes da correção de
+    charset dos formulários.
+    """
+    import unicodedata
+
+    texto = html.unescape(str(texto or ""))
+    if "Ã" in texto or "Â" in texto:
+        try:
+            texto = texto.encode("latin-1").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+    sem_acento = "".join(
+        c for c in unicodedata.normalize("NFKD", texto) if not unicodedata.combining(c)
+    )
+    return " ".join(sem_acento.lower().split())
+
+
+def _bloco_resumido(bloco: dict) -> dict:
+    estado = str(bloco.get("estado") or "")
+    descricao = str(bloco.get("descricao") or "")
+    if "Ã" in descricao or "Â" in descricao:
+        try:
+            descricao = descricao.encode("latin-1").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+    return {
+        "id": str(bloco.get("id") or ""),
+        "descricao": descricao,
+        "estado": estado,
+        "estado_descricao": _ESTADOS_BLOCO.get(estado, estado),
+        "unidade": bloco.get("siglaUnidade"),
+        "numero_processos": bloco.get("numeroProcessos"),
+    }
+
+
+async def _pesquisar_blocos(buscar, resumir, nome: str, estado: str, limit: int) -> dict:
+    """Busca de blocos (interno ou de assinatura) por nome, tolerante a acento.
+
+    1) busca nativa do SEI (`filter`, sensível a acento/charset);
+    2) varredura paginada comparada normalizada no servidor MCP.
+    Sem nome, para ao atingir `limit` e devolve total desconhecido.
+    """
+    estado = ",".join(e.strip().upper() for e in str(estado or "").split(",") if e.strip())
+    termos = _normalizar_busca(nome).split()
+    encontrados: dict[str, dict] = {}
+    varridos = 0
+    truncado = False
+    parou_cedo = False
+
+    def considerar(itens):
+        for bruto in itens or []:
+            if not isinstance(bruto, dict):
+                continue
+            bloco = resumir(bruto)
+            alvo = _normalizar_busca(bloco["descricao"])
+            if bloco["id"] and all(t in alvo for t in termos):
+                encontrados.setdefault(bloco["id"], bloco)
+
+    if termos:
+        try:
+            r = await buscar(filtro=nome, limit=_TAM_PAGINA_BLOCOS, estado=estado)
+            considerar(r.get("blocos"))
+        except Exception:
+            logger.debug("Busca nativa de blocos falhou; seguindo na varredura", exc_info=True)
+
+    for pagina in range(_MAX_PAGINAS_BLOCOS):
+        if not termos and len(encontrados) >= limit:
+            parou_cedo = True
+            break
+        r = await buscar(limit=_TAM_PAGINA_BLOCOS, start=pagina, estado=estado)
+        itens = r.get("blocos") or []
+        varridos += len(itens)
+        considerar(itens)
+        if len(itens) < _TAM_PAGINA_BLOCOS:
+            break
+    else:
+        truncado = True
+
+    blocos = sorted(encontrados.values(), key=lambda b: int(b["id"] or 0), reverse=True)
+    resultado = {
+        "nome_pesquisado": nome,
+        "estado": estado or "todos",
+        "total_encontrado": None if parou_cedo else len(blocos),
+        "retornados": min(len(blocos), limit),
+        "tem_mais": parou_cedo or len(blocos) > limit,
+        "blocos": blocos[:limit],
+    }
+    if truncado:
+        resultado["_aviso"] = (
+            f"A unidade tem mais de {varridos} blocos; só os "
+            f"{varridos} mais recentes foram verificados. Refine o nome ou o estado."
+        )
+    return resultado
+
+
+def _bloco_assinatura_resumido(bruto: dict) -> dict:
+    atrib = bruto.get("atributos") if isinstance(bruto.get("atributos"), dict) else bruto
+    base = _bloco_resumido({
+        "id": bruto.get("id") or atrib.get("idBloco"),
+        "descricao": atrib.get("descricao"),
+        "estado": atrib.get("estado"),
+        "siglaUnidade": atrib.get("siglaUnidade"),
+    })
+    base.pop("numero_processos", None)
+    base["numero_documentos"] = atrib.get("numeroDocumentos")
+    base["disponibilizado_para"] = [
+        u.get("unidade") for u in atrib.get("unidades") or [] if isinstance(u, dict)
+    ]
+    return base
+
+
+@mcp.tool()
+async def sei_pesquisar_blocos_internos(
+    nome: str = "",
+    estado: str = "",
+    limit: int = 50,
+    ctx: Context = None,
+) -> str:
+    """Pesquisa blocos internos da unidade atual pelo nome (descrição).
+
+    A busca ignora acentos e maiúsculas e aceita as palavras em qualquer
+    ordem: "contratos sejuc" encontra "SEJUC – Contratos 2026". Sem `nome`,
+    lista os blocos (mais recentes primeiro).
+
+    Os blocos são da unidade ativa — use sei_trocar_unidade antes para
+    pesquisar em outra. Use o `id` retornado em sei_listar_processos_bloco_interno,
+    sei_incluir_processo_bloco_interno etc.
+
+    Parâmetros:
+    - nome: palavras do nome do bloco (vazio = todos)
+    - estado: filtra por estado, códigos separados por vírgula:
+      A=Aberto, C=Concluído, D=Disponibilizado, R=Retornado, B=Recebido
+    - limit: máximo de blocos devolvidos (padrão 50)
+    """
+    try:
+        client = _get_client(ctx)
+        return _json(await _pesquisar_blocos(
+            client.pesquisar_blocos_internos, _bloco_resumido, nome, estado, limit))
+    except Exception as e:
+        return _error(str(e))
+
+
+# ---------------------------------------------------------------------------
+# Prazos e pendências da unidade
+# ---------------------------------------------------------------------------
+
+def _hoje():
+    """Data de hoje no fuso do órgão (SEI_FUSO_HORARIO, padrão America/Sao_Paulo)."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    try:
+        fuso = ZoneInfo(os.environ.get("SEI_FUSO_HORARIO", "America/Sao_Paulo"))
+    except Exception:
+        fuso = ZoneInfo("America/Sao_Paulo")
+    return datetime.now(fuso).date()
+
+
+async def _processos_da_unidade(client: SEIClient, maximo: int) -> list[dict]:
+    """Caixa da unidade atual, paginada (start = página), até `maximo` itens."""
+    itens: list[dict] = []
+    pagina = 0
+    while len(itens) < maximo:
+        r = await client.listar_processos(limit=50, start=pagina)
+        lote = [p for p in (r.get("processos") or []) if isinstance(p, dict)]
+        itens.extend(lote)
+        if len(lote) < 50:
+            break
+        pagina += 1
+    return itens[:maximo]
+
+
+def _prazo_do_processo(bruto: dict, hoje) -> dict | None:
+    """Prazo de um item de /processo/listar: retorno programado ou marcador com data."""
+    from datetime import date
+
+    att = bruto.get("atributos") or {}
+    status = att.get("status") or {}
+    origem, data_txt = None, None
+    retorno = status.get("retornoData")
+    if isinstance(retorno, dict) and retorno.get("dataProgramada"):
+        data_txt = str(retorno["dataProgramada"])
+        origem = f"retorno programado (enviado por {retorno.get('unidade') or '?'})"
+    else:
+        for m in att.get("marcador") or []:
+            if isinstance(m, dict):
+                achado = re.search(r"(\d{2})/(\d{2})/(\d{4})", f"{m.get('texto') or ''} {m.get('nome') or ''}")
+                if achado:
+                    data_txt = achado.group(0)
+                    origem = f"marcador {html.unescape(str(m.get('nome') or '')).strip()}"
+                    break
+    if not data_txt:
+        return None
+    try:
+        d, mth, a = (int(x) for x in re.findall(r"\d+", data_txt)[:3])
+        alvo = date(a, mth, d)
+    except Exception:
+        return None
+    dias = (alvo - hoje).days
+    if dias < 0:
+        situacao = f"vencido há {-dias} dia(s)"
+    elif dias == 0:
+        situacao = "vence hoje"
+    else:
+        situacao = f"vence em {dias} dia(s)"
+    return {"prazo": alvo.strftime("%d/%m/%Y"), "dias_restantes": dias,
+            "situacao": situacao, "origem": origem}
+
+
+def _processo_resumido(bruto: dict, unidade_ativa: str | None) -> dict:
+    p = shape_processo_resumido(bruto, unidade_ativa)
+    return {
+        "protocolo": p.get("protocolo"),
+        "id_procedimento": p.get("id_procedimento"),
+        "tipo": p.get("tipo"),
+        "descricao": p.get("descricao"),
+        "atribuido_a": (p.get("atribuido_unidade_atual") or {}).get("nome")
+        if isinstance(p.get("atribuido_unidade_atual"), dict) else p.get("atribuido_unidade_atual"),
+    }
+
+
+@mcp.tool()
+async def sei_listar_prazos(
+    dias: int = 15,
+    incluir_vencidos: bool = True,
+    max_processos: int = 200,
+    ctx: Context = None,
+) -> str:
+    """Lista processos da unidade atual com prazo vencido ou vencendo em até `dias`.
+
+    O prazo vem do retorno programado do SEI (data em que o processo deve
+    voltar) ou de um marcador cujo texto tenha data (dd/mm/aaaa). Ordenado do
+    mais urgente ao menos urgente. Somente leitura.
+
+    Parâmetros:
+    - dias: horizonte em dias a partir de hoje (padrão 15)
+    - incluir_vencidos: incluir os já vencidos (padrão true)
+    - max_processos: quantos processos da caixa examinar (padrão 200)
+    """
+    try:
+        client = _get_client(ctx)
+        hoje = _hoje()
+        processos = await _processos_da_unidade(client, max_processos)
+        itens = []
+        for bruto in processos:
+            prazo = _prazo_do_processo(bruto, hoje)
+            if not prazo or prazo["dias_restantes"] > dias:
+                continue
+            if prazo["dias_restantes"] < 0 and not incluir_vencidos:
+                continue
+            itens.append({**_processo_resumido(bruto, client._unidade_ativa), **prazo})
+        itens.sort(key=lambda x: x["dias_restantes"])
+        return _json({
+            "hoje": hoje.strftime("%d/%m/%Y"),
+            "horizonte_dias": dias,
+            "processos_examinados": len(processos),
+            "total": len(itens),
+            "vencidos": sum(1 for i in itens if i["dias_restantes"] < 0),
+            "prazos": itens,
+        })
+    except Exception as e:
+        return _error(str(e))
+
+
+async def _documentos_sem_assinatura(client: SEIClient, processos: list[dict],
+                                     unidade: str | None, maximo: int) -> list[dict]:
+    """Documentos internos gerados pela unidade, não assinados nem cancelados."""
+    sem = asyncio.Semaphore(4)
+    achados: list[dict] = []
+
+    async def examinar(bruto):
+        att = bruto.get("atributos") or {}
+        id_proc = str(att.get("idProcedimento") or bruto.get("id") or "")
+        if not id_proc:
+            return
+        async with sem:
+            try:
+                dados = await client.listar_documentos_todos(id_proc)
+            except Exception:
+                return
+        for d in dados.get("documentos") or []:
+            a = d.get("atributos") or {}
+            st = a.get("status") or {}
+            if (a.get("tipoDocumento") == "I" and str(a.get("idUnidade")) == str(unidade)
+                    and st.get("documentoAssinado") == "N" and st.get("documentoCancelado") != "S"):
+                achados.append({
+                    "_id": str(d.get("id") or a.get("idProtocolo") or ""),
+                    "documento": html.unescape(str(a.get("nomeComposto") or "")),
+                    "numero_sei": a.get("protocoloFormatado"),
+                    "descricao": html.unescape(str(a.get("informacao") or "")),
+                    "processo": att.get("numero"),
+                })
+
+    await asyncio.gather(*(examinar(b) for b in processos[:maximo]))
+
+    # Idade de cada minuta: a listagem não traz data; a consulta do documento traz.
+    from datetime import datetime
+    hoje = _hoje()
+
+    async def datar(item):
+        async with sem:
+            try:
+                meta = await client.consultar_documento_interno(item["_id"])
+                criado = datetime.strptime(str(meta.get("dataElaboracao")), "%d/%m/%Y").date()
+                item["criado_em"] = criado.strftime("%d/%m/%Y")
+                item["dias_sem_assinatura"] = (hoje - criado).days
+            except Exception:
+                pass
+
+    await asyncio.gather(*(datar(i) for i in achados[:40]))
+    for item in achados:
+        item.pop("_id", None)
+    achados.sort(key=lambda i: -(i.get("dias_sem_assinatura") or 0))
+    return achados
+
+
+@mcp.tool()
+async def sei_listar_pendencias(
+    dias_prazo: int = 7,
+    verificar_documentos: int = 20,
+    max_processos: int = 200,
+    ctx: Context = None,
+) -> str:
+    """Resumo das pendências da unidade atual — o "o que eu preciso fazer hoje".
+
+    Reúne, numa chamada só e sem alterar nada:
+    - prazos vencidos ou vencendo em até `dias_prazo` dias;
+    - processos recebidos e ainda não abertos na unidade;
+    - processos com documento novo;
+    - processos atribuídos a você;
+    - blocos de assinatura abertos, disponibilizados ou retornados;
+    - documentos gerados pela unidade e ainda SEM ASSINATURA, nos
+      `verificar_documentos` processos mais recentes da caixa (cada um custa
+      uma consulta ao SEI; 0 desliga).
+
+    Para outra unidade, use sei_trocar_unidade antes.
+    """
+    try:
+        client = _get_client(ctx)
+        hoje = _hoje()
+        processos = await _processos_da_unidade(client, max_processos)
+        unidade = client._unidade_ativa
+        meu_id = str(getattr(client, "_id_usuario", "") or "")
+        meu_nome = _normalizar_busca(getattr(client, "_nome_usuario", "") or "")
+
+        prazos, nao_lidos, doc_novo, meus = [], [], [], []
+        for bruto in processos:
+            att = bruto.get("atributos") or {}
+            st = att.get("status") or {}
+            resumo = _processo_resumido(bruto, unidade)
+            prazo = _prazo_do_processo(bruto, hoje)
+            if prazo and prazo["dias_restantes"] <= dias_prazo:
+                prazos.append({**resumo, **prazo})
+            if str(st.get("processoAcessadoUnidade")) == "N":
+                nao_lidos.append(resumo)
+            if str(st.get("documentoNovo")) == "S":
+                doc_novo.append(resumo)
+            atrib = shape_processo_resumido(bruto, unidade).get("atribuido_unidade_atual")
+            if isinstance(atrib, dict) and (
+                (meu_id and str(atrib.get("id_usuario") or "") == meu_id)
+                or (meu_nome and _normalizar_busca(atrib.get("nome") or "") == meu_nome)
+            ):
+                meus.append(resumo)
+        prazos.sort(key=lambda x: x["dias_restantes"])
+
+        blocos = []
+        try:
+            r = await client.pesquisar_blocos_assinatura(limit=100, estado="A,D,R")
+            sigla_atual = next((u.get("sigla") for u in await client.listar_unidades_usuario()
+                                if u.get("atual")), None)
+            for b in r.get("blocos") or []:
+                resumo_b = _bloco_assinatura_resumido(b)
+                if not resumo_b.get("numero_documentos") or str(resumo_b["numero_documentos"]) == "0":
+                    continue
+                resumo_b["origem"] = ("recebido de outra unidade"
+                                      if sigla_atual and resumo_b.get("unidade") != sigla_atual
+                                      else "da unidade")
+                blocos.append(resumo_b)
+        except Exception:
+            logger.debug("Falha ao listar blocos de assinatura", exc_info=True)
+
+        sem_assinatura = (await _documentos_sem_assinatura(client, processos, unidade, verificar_documentos)
+                          if verificar_documentos > 0 else [])
+
+        return _json({
+            "hoje": hoje.strftime("%d/%m/%Y"),
+            "processos_na_caixa": len(processos),
+            "resumo": {
+                "prazos_ate_%d_dias" % dias_prazo: len(prazos),
+                "nao_lidos": len(nao_lidos),
+                "com_documento_novo": len(doc_novo),
+                "atribuidos_a_mim": len(meus),
+                "blocos_de_assinatura": len(blocos),
+                "documentos_sem_assinatura": len(sem_assinatura),
+            },
+            "prazos": prazos,
+            "nao_lidos": nao_lidos,
+            "com_documento_novo": doc_novo,
+            "atribuidos_a_mim": meus,
+            "blocos_de_assinatura": blocos,
+            "documentos_sem_assinatura": sem_assinatura,
+            "_nota": (f"Documentos sem assinatura conferidos nos {min(verificar_documentos, len(processos))} "
+                      "processos mais recentes da caixa."),
+        })
+    except Exception as e:
+        return _error(str(e))
+
+
+# ---------------------------------------------------------------------------
+# Assinatura em lote, modelos de criação, prazos no texto e marcar prazo
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+async def sei_assinar_documentos(
+    documentos: str,
+    cargo: str = "",
+    ctx: Context = None,
+) -> str:
+    """Assina vários documentos avulsos de uma vez, sem precisar de bloco.
+
+    Parâmetros:
+    - documentos: números SEI (ou ids internos) separados por vírgula ou espaço
+    - cargo: id (ex.: "7376") ou nome do cargo. Sem cargo — ou ambíguo — nada
+      é assinado e a resposta lista os cargos disponíveis.
+
+    Os documentos precisam ser da mesma unidade: ela é ativada antes de assinar.
+    A resposta confere, documento a documento, se a assinatura entrou.
+    """
+    try:
+        client = _get_client(ctx)
+        referencias = [r for r in re.split(r"[,\s;]+", documentos or "") if r.strip()]
+        if not referencias:
+            return _error("Informe ao menos um documento.")
+        ids, nomes = [], {}
+        for ref in referencias:
+            doc_id, _ = await _resolver_documento(client, ref)
+            ids.append(doc_id)
+            nomes[doc_id] = ref
+        if not cargo:
+            return await _pedir_cargo(client)
+
+        await client._get_headers()
+        if not client._id_usuario:
+            await client.autenticar()
+        if not client._id_usuario:
+            return _error("Assinatura não enviada: a autenticação do SEI não informou o IdUsuario.")
+        unidade_ativada = await _ativar_unidade_geradora(client, ids[0])
+        cargo, escolha = await _resolver_cargo(client, cargo)
+        if escolha:
+            return escolha
+
+        resultado = await client.assinar_documentos(
+            ids, login=client._usuario, senha=client._senha, cargo=cargo,
+            orgao=str(client._id_orgao_usuario or client._orgao or ""),
+            id_usuario=str(client._id_usuario),
+        )
+        conferencia = []
+        for doc_id in ids:
+            try:
+                assinaturas = await client.listar_assinaturas(doc_id)
+                assinado = any(_normalizar_busca(a.get("cargo") or "") == _normalizar_busca(cargo)
+                               for a in assinaturas or [] if isinstance(a, dict))
+            except Exception:
+                assinado = None
+            conferencia.append({"documento": nomes[doc_id], "id": doc_id, "assinado": assinado})
+        saida = {"resultado": resultado, "cargo": cargo, "documentos": conferencia}
+        if unidade_ativada:
+            saida["_unidade_ativada"] = unidade_ativada
+        return _json(saida)
+    except Exception as e:
+        return _error(str(e))
+
+
+async def _resolver_tipo_processo(client: SEIClient, tipo: str) -> tuple[str, str]:
+    tipo = str(tipo or "").strip()
+    if tipo.isdigit():
+        return tipo, ""
+    r = await client.pesquisar_tipos_processo(limit=500)
+    tipos = r.get("tipos") or r.get("tipos_processo") or r.get("data") or []
+    alvo = _normalizar_busca(tipo)
+    exatos = [t for t in tipos if _normalizar_busca(t.get("nome", "")) == alvo]
+    parecidos = exatos or [t for t in tipos if all(x in _normalizar_busca(t.get("nome", "")) for x in alvo.split())]
+    if len(parecidos) == 1:
+        return str(parecidos[0]["id"]), parecidos[0].get("nome", "")
+    raise ValueError(
+        f"Tipo de processo {tipo!r} " + ("não encontrado." if not parecidos else "ambíguo: ")
+        + ", ".join(f"{t.get('nome')} (id {t.get('id')})" for t in parecidos[:10])
+    )
+
+
+@mcp.tool()
+async def sei_consultar_modelo_documento(
+    tipo: str,
+    processo: str = "",
+    ctx: Context = None,
+) -> str:
+    """O que o SEI sugere ao criar um documento do tipo: assuntos, se aceita
+    interessados/destinatários e demais regras do tipo no órgão.
+
+    - tipo: id ou nome do tipo de documento (ex.: "Ofício")
+    - processo: opcional; algumas sugestões dependem do processo
+    """
+    try:
+        client = _get_client(ctx)
+        id_serie, nome = (str(tipo).strip(), "") if str(tipo).strip().isdigit() \
+            else await _resolver_tipo_documento(client, tipo)
+        id_proc = await _resolver_processo(client, processo) if processo else ""
+        dados = await client.modelo_documento(id_serie, id_proc)
+        return _json({"tipo": nome or id_serie, "id_serie": id_serie, "modelo": dados})
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool()
+async def sei_consultar_modelo_processo(tipo: str, ctx: Context = None) -> str:
+    """O que o SEI sugere ao criar um processo do tipo: assuntos padrão, níveis
+    de acesso permitidos e hipótese legal sugerida.
+
+    - tipo: id ou nome do tipo de processo (ex.: "Aquisição de Material Permanente")
+    """
+    try:
+        client = _get_client(ctx)
+        id_tipo, nome = await _resolver_tipo_processo(client, tipo)
+        dados = await client.modelo_processo(id_tipo)
+        return _json({"tipo": nome or id_tipo, "id_tipo_processo": id_tipo, "modelo": dados})
+    except Exception as e:
+        return _error(str(e))
+
+
+_MESES = {"janeiro": 1, "fevereiro": 2, "marco": 3, "abril": 4, "maio": 5, "junho": 6, "julho": 7,
+          "agosto": 8, "setembro": 9, "outubro": 10, "novembro": 11, "dezembro": 12}
+_RE_PRAZO_DATA = re.compile(
+    r"(at[eé]|prazo|data[- ]limite|impreterivelmente|no dia|vencimento)[^.;]{0,80}?"
+    r"(\d{1,2})[/.](\d{1,2})[/.](\d{4})", re.I)
+_RE_PRAZO_EXTENSO = re.compile(
+    r"(at[eé]|prazo|data[- ]limite|no dia)[^.;]{0,60}?(\d{1,2})\s+de\s+([a-zç]+)\s+de\s+(\d{4})", re.I)
+_RE_PRAZO_RELATIVO = re.compile(
+    r"(?:no\s+)?prazo\s+(?:m[aá]ximo\s+)?de\s+(\d{1,3})\s*(?:\([^)]{0,30}\)\s*)?dias?(\s+[uú]teis)?", re.I)
+
+
+def _somar_dias(inicio, dias: int, uteis: bool):
+    from datetime import timedelta
+    if not uteis:
+        return inicio + timedelta(days=dias)
+    atual, faltam = inicio, dias
+    while faltam > 0:
+        atual += timedelta(days=1)
+        if atual.weekday() < 5:
+            faltam -= 1
+    return atual
+
+
+def _prazos_no_texto(texto: str, data_documento=None) -> list[dict]:
+    """Datas de prazo citadas num texto, com o trecho de onde saíram."""
+    from datetime import date
+
+    achados = []
+    plano = " ".join(texto.split())
+    sem_acento = _normalizar_busca(plano)
+
+    def trecho(ini, fim):
+        return plano[max(0, ini - 60):min(len(plano), fim + 40)].strip()
+
+    for m in _RE_PRAZO_DATA.finditer(plano):
+        try:
+            alvo = date(int(m.group(4)), int(m.group(3)), int(m.group(2)))
+        except ValueError:
+            continue
+        achados.append({"data": alvo, "tipo": "data", "trecho": trecho(m.start(), m.end())})
+    for m in _RE_PRAZO_EXTENSO.finditer(sem_acento):
+        mes = _MESES.get(m.group(3))
+        if not mes:
+            continue
+        try:
+            alvo = date(int(m.group(4)), mes, int(m.group(2)))
+        except ValueError:
+            continue
+        achados.append({"data": alvo, "tipo": "data por extenso", "trecho": trecho(m.start(), m.end())})
+    if data_documento:
+        for m in _RE_PRAZO_RELATIVO.finditer(plano):
+            uteis = bool(m.group(2))
+            alvo = _somar_dias(data_documento, int(m.group(1)), uteis)
+            achados.append({"data": alvo, "tipo": f"{m.group(1)} dias{' úteis' if uteis else ''} a partir do documento",
+                            "trecho": trecho(m.start(), m.end())})
+    vistos, unicos = set(), []
+    for a in achados:
+        if a["data"] not in vistos:
+            vistos.add(a["data"])
+            unicos.append(a)
+    return unicos
+
+
+@mcp.tool()
+async def sei_buscar_prazos_no_texto(
+    processo: str,
+    documentos: int = 5,
+    ctx: Context = None,
+) -> str:
+    """Procura prazos escritos no texto dos documentos mais recentes de um processo.
+
+    Encontra "até 04/11/2026", "prazo: 04/11/2026", "até 4 de novembro de 2026"
+    e "no prazo de 5 (cinco) dias úteis" (contado da data do documento). Útil
+    quando o prazo não foi programado no SEI, só escrito num ofício. Para que
+    ele passe a aparecer em sei_listar_prazos, use sei_marcar_prazo.
+    Somente leitura; lê só documentos gerados no SEI (HTML).
+
+    - processo: número do processo ou IdProcedimento
+    - documentos: quantos documentos, a partir do mais recente (padrão 5)
+    """
+    try:
+        from datetime import datetime
+
+        client = _get_client(ctx)
+        hoje = _hoje()
+        id_proc = await _resolver_processo(client, processo)
+        dados = await client.listar_documentos_todos(id_proc)
+        internos = [d for d in dados.get("documentos") or []
+                    if (d.get("atributos") or {}).get("tipoDocumento") == "I"
+                    and ((d.get("atributos") or {}).get("status") or {}).get("documentoCancelado") != "S"]
+        sugestoes = []
+        for d in internos[-documentos:][::-1]:
+            a = d.get("atributos") or {}
+            doc_id = str(d.get("id") or a.get("idProtocolo") or "")
+            try:
+                bruto = await client.visualizar_documento_interno(doc_id)
+            except Exception:
+                continue
+            data_doc = None
+            try:
+                meta = await client.consultar_documento_interno(doc_id)
+                data_doc = datetime.strptime(str(meta.get("dataElaboracao")), "%d/%m/%Y").date()
+            except Exception:
+                pass
+            for p in _prazos_no_texto(html_to_text(bruto), data_doc):
+                dias = (p["data"] - hoje).days
+                sugestoes.append({
+                    "prazo": p["data"].strftime("%d/%m/%Y"),
+                    "dias_restantes": dias,
+                    "situacao": ("vencido há %d dia(s)" % -dias if dias < 0
+                                 else "vence hoje" if dias == 0 else "vence em %d dia(s)" % dias),
+                    "como_achado": p["tipo"],
+                    "trecho": p["trecho"],
+                    "documento": html.unescape(str(a.get("nomeComposto") or "")),
+                    "numero_sei": a.get("protocoloFormatado"),
+                })
+        sugestoes.sort(key=lambda x: x["dias_restantes"])
+        return _json({
+            "processo": processo,
+            "documentos_lidos": min(documentos, len(internos)),
+            "prazos_encontrados": sugestoes,
+            "dica": "Confira o trecho antes de usar. Para registrar o prazo no processo, use sei_marcar_prazo.",
+        })
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool()
+async def sei_marcar_prazo(
+    processo: str,
+    data: str,
+    descricao: str = "",
+    marcador: str = "Prazo",
+    ctx: Context = None,
+) -> str:
+    """Registra um prazo no processo com um marcador da unidade.
+
+    O texto do marcador fica "Prazo: dd/mm/aaaa – descrição", e o prazo passa
+    a aparecer em sei_listar_prazos e sei_listar_pendencias.
+
+    - processo: número do processo ou IdProcedimento
+    - data: dd/mm/aaaa
+    - descricao: o que vence (ex.: "resposta à SELC")
+    - marcador: nome (ou id) de um marcador EXISTENTE da unidade; padrão "Prazo".
+      Se não existir, nada é feito e a resposta lista os marcadores da unidade
+      (criar marcador muda a lista de toda a unidade — decisão do usuário).
+    """
+    try:
+        from datetime import datetime
+
+        client = _get_client(ctx)
+        try:
+            alvo = datetime.strptime(str(data).strip(), "%d/%m/%Y").date()
+        except ValueError:
+            return _error("Data inválida: use dd/mm/aaaa (ex.: 04/11/2026).")
+        id_proc = await _resolver_processo(client, processo)
+
+        id_marcador, nome_marcador = str(marcador).strip(), str(marcador).strip()
+        if not id_marcador.isdigit():
+            r = await client.pesquisar_marcadores(limit=200)
+            marcadores = r.get("marcadores") or r.get("data") or []
+            alvo_nome = _normalizar_busca(marcador)
+            achados = [m for m in marcadores if _normalizar_busca(str(m.get("nome") or "")) == alvo_nome] \
+                or [m for m in marcadores if alvo_nome in _normalizar_busca(str(m.get("nome") or ""))]
+            if len(achados) != 1:
+                return _json({
+                    "error": (f"Não há marcador {marcador!r} na unidade." if not achados
+                              else f"Mais de um marcador corresponde a {marcador!r}."),
+                    "marcadores_disponiveis": [{"id": m.get("id"), "nome": m.get("nome")}
+                                               for m in (achados or marcadores)],
+                    "dica": "Nada foi feito. Escolha um marcador existente (parâmetro `marcador`) "
+                            "ou peça para criar um com sei_criar_marcador.",
+                })
+            id_marcador, nome_marcador = str(achados[0].get("id")), str(achados[0].get("nome"))
+
+        texto = f"Prazo: {alvo.strftime('%d/%m/%Y')}" + (f" – {descricao.strip()}" if descricao.strip() else "")
+        resultado = await client.marcar_processo(id_proc, id_marcador, texto)
+        dias = (alvo - _hoje()).days
+        return _json({
+            "resultado": resultado,
+            "processo": processo,
+            "marcador": nome_marcador,
+            "texto": texto,
+            "situacao": ("vencido há %d dia(s)" % -dias if dias < 0
+                         else "vence hoje" if dias == 0 else "vence em %d dia(s)" % dias),
+        })
+    except Exception as e:
+        return _error(str(e))
+
+
 @mcp.tool()
 async def sei_listar_processos_bloco_interno(
     id_bloco: str,
@@ -4448,10 +6164,11 @@ async def sei_retirar_documentos_bloco_assinatura(
 ) -> str:
     """Retira documento(s) de um bloco de assinatura.
 
-    - documentos: ID(s) de documento(s) separados por vírgula
+    - documentos: número(s) SEI ou id(s) interno(s), separados por vírgula
     """
     try:
         client = _get_client(ctx)
+        documentos = await _resolver_documentos(client, documentos)
         result = await client.retirar_documento_bloco_assinatura(id_bloco, documentos)
         return _json(result)
     except Exception as e:
@@ -4563,6 +6280,7 @@ async def sei_anotar_documento_bloco_assinatura(
     """
     try:
         client = _get_client(ctx)
+        documento = await _resolver_documentos(client, documento)
         result = await client.anotar_documento_bloco_assinatura(id_bloco, documento, descricao)
         return _json(result)
     except Exception as e:
@@ -4583,8 +6301,74 @@ async def sei_alterar_anotacao_bloco_assinatura(
     """
     try:
         client = _get_client(ctx)
+        documento = await _resolver_documentos(client, documento)
         result = await client.alterar_anotacao_bloco_assinatura(id_bloco, documento, descricao)
         return _json(result)
+    except Exception as e:
+        return _error(str(e))
+
+
+# ---------------------------------------------------------------------------
+# Administração: bloqueio de usuários (lista compartilhada com FIPLAN RR e SGP2RR)
+# ---------------------------------------------------------------------------
+from mcp.types import ToolAnnotations as _ToolAnnotations  # noqa: E402
+
+_ANNOT_ADMIN_LEITURA = _ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+_ANNOT_ADMIN_ESCRITA = _ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+                                        idempotentHint=True, openWorldHint=False)
+
+
+def _admin_atual() -> str:
+    """Login do SEI de quem chama, se for administrador (modo HTTP)."""
+    from mcp_seipro import admin_bloqueios as adm
+
+    if not _http_mode:
+        raise adm.AdminErro("O bloqueio de usuários só existe no conector online (OAuth).")
+    _, creds = _credenciais_sessao()
+    usuario = creds.get("sei_usuario") or ""
+    if not adm.eh_admin(usuario):
+        raise adm.AdminErro(f"Restrito a administradores do conector ({adm.arquivo_admins()}).")
+    return usuario
+
+
+@mcp.tool(annotations=_ANNOT_ADMIN_LEITURA)
+async def sei_admin_bloqueios() -> str:
+    """ADMINISTRAÇÃO (só administradores): LISTA DE BLOQUEIO de usuários (compartilhada com os
+    conectores do FIPLAN e do SGP2RR), com quem bloqueou, quando e o motivo, e os usuários que já
+    fizeram ações de escrita pelo conector (auditoria)."""
+    from mcp_seipro import admin_bloqueios as adm
+
+    try:
+        _admin_atual()
+        return _json(adm.situacao())
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool(annotations=_ANNOT_ADMIN_ESCRITA)
+async def sei_admin_bloquear(usuario: str, motivo: str = "", confirmar: bool = False) -> str:
+    """ADMINISTRAÇÃO (só administradores): BLOQUEIA um usuário (login do SEI ou CPF) em TODOS os
+    conectores que usam a lista compartilhada (SEI, FIPLAN, SGP2RR). A conexão dele cai no próximo
+    pedido e a tela de login recusa nova conexão. Não mexe no cadastro da pessoa no SEI.
+    Sem confirmar=true só mostra o que será feito: mostre ao usuário e só repita com confirmar=true
+    depois da confirmação explícita dele."""
+    from mcp_seipro import admin_bloqueios as adm
+
+    try:
+        return _json(adm.bloquear(_admin_atual(), usuario, motivo, confirmar))
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool(annotations=_ANNOT_ADMIN_ESCRITA)
+async def sei_admin_desbloquear(usuario: str, confirmar: bool = False) -> str:
+    """ADMINISTRAÇÃO (só administradores): retira um usuário da lista de bloqueio (vale para todos os
+    conectores). A pessoa precisa conectar de novo. Sem confirmar=true só mostra o que será feito."""
+    from mcp_seipro import admin_bloqueios as adm
+
+    try:
+        _admin_atual()
+        return _json(adm.desbloquear(usuario, confirmar))
     except Exception as e:
         return _error(str(e))
 
@@ -4614,6 +6398,9 @@ _ANNOT_VERBOS_IDEMPOTENTES = {"alterar", "editar"}  # reaplicar o mesmo conteúd
 
 # Título legível de cada tool (campo `title` do MCP, exigido pelo diretório).
 _TITULOS_TOOLS = {
+    "sei_admin_bloqueios": "Administração: lista de bloqueio de usuários",
+    "sei_admin_bloquear": "Administração: bloquear usuário",
+    "sei_admin_desbloquear": "Administração: desbloquear usuário",
     "sei_listar_unidades": "Listar unidades do usuário",
     "sei_trocar_unidade": "Trocar unidade ativa",
     "sei_pesquisar_unidades": "Pesquisar unidades",
@@ -4660,6 +6447,7 @@ _TITULOS_TOOLS = {
     "sei_assinar_bloco": "Assinar bloco de assinatura",
     "sei_assinar_documentos_bloco": "Assinar documentos do bloco",
     "sei_criar_marcador": "Criar marcador",
+    "sei_alterar_marcador": "Alterar marcador",
     "sei_excluir_marcador": "Excluir marcador",
     "sei_marcar_processo": "Marcar processo",
     "sei_pesquisar_marcadores": "Pesquisar marcadores",
@@ -4677,6 +6465,14 @@ _TITULOS_TOOLS = {
     "sei_disponibilizar_bloco_assinatura": "Disponibilizar bloco de assinatura",
     "sei_cancelar_disponibilizacao_bloco": "Cancelar disponibilização de bloco",
     "sei_pesquisar_blocos_assinatura": "Pesquisar blocos de assinatura",
+    "sei_pesquisar_blocos_internos": "Pesquisar blocos internos",
+    "sei_listar_prazos": "Listar prazos da unidade",
+    "sei_assinar_documentos": "Assinar vários documentos",
+    "sei_consultar_modelo_documento": "Consultar modelo de tipo de documento",
+    "sei_consultar_modelo_processo": "Consultar modelo de tipo de processo",
+    "sei_buscar_prazos_no_texto": "Buscar prazos no texto dos documentos",
+    "sei_marcar_prazo": "Marcar prazo no processo",
+    "sei_listar_pendencias": "Listar pendências da unidade",
     "sei_criar_anotacao": "Criar anotação no processo",
     "sei_versao": "Versão do SEI e do wssei",
     "sei_listar_orgaos": "Listar órgãos",
@@ -4685,6 +6481,8 @@ _TITULOS_TOOLS = {
     "sei_pesquisar_outras_unidades": "Pesquisar outras unidades",
     "sei_pesquisar_textos_padrao": "Pesquisar textos padrão",
     "sei_consultar_documento_externo": "Consultar documento externo",
+    "sei_consultar_documento_interno": "Consultar documento interno",
+    "sei_converter_documento": "Converter documento para outro tipo",
     "sei_alterar_documento_interno": "Alterar metadados de documento interno",
     "sei_alterar_documento_externo": "Alterar documento externo",
     "sei_pesquisar_tipos_conferencia": "Pesquisar tipos de conferência",
@@ -4769,6 +6567,170 @@ def _aplicar_tool_annotations() -> None:
 _aplicar_tool_annotations()
 
 
+def _autor_auditoria() -> dict:
+    """Quem está chamando: sessão OAuth (HTTP) ou SEI_USUARIO (stdio)."""
+    from mcp_seipro import auditoria
+
+    if _http_mode:
+        try:
+            sid, creds = _credenciais_sessao()
+            return auditoria.identificar(sid, creds.get("sei_usuario"))
+        except Exception:
+            return auditoria.identificar(None, None)
+    return auditoria.identificar(None, os.environ.get("SEI_USUARIO"))
+
+
+def _aplicar_auditoria() -> None:
+    """Envolve as tools de ESCRITA para registrar autor, alvo e resultado.
+
+    Usa a mesma classificação das annotations: verbo fora de
+    `_ANNOT_VERBOS_LEITURA` é escrita. O SDK chama `tool.fn(**args, ctx=...)`
+    com os argumentos já validados, então o wrapper não muda o schema.
+    """
+    import functools
+    from mcp_seipro import auditoria
+
+    tools = getattr(getattr(mcp, "_tool_manager", None), "_tools", None) or {}
+    for nome, tool in tools.items():
+        partes = nome.split("_")
+        verbo = partes[1] if len(partes) > 1 else ""
+        if verbo in _ANNOT_VERBOS_LEITURA or getattr(tool.fn, "_auditada", False):
+            continue
+
+        original = tool.fn
+
+        @functools.wraps(original)
+        async def auditada(*args, __nome=nome, __fn=original, **kwargs):
+            inicio = time.monotonic()
+            try:
+                retorno = await __fn(*args, **kwargs)
+            except Exception as e:
+                auditoria.registrar({
+                    **_autor_auditoria(), "tool": __nome,
+                    "args": auditoria.resumir_argumentos(kwargs),
+                    "ok": False, "resultado": {"erro": str(e)[:300]},
+                    "ms": int((time.monotonic() - inicio) * 1000),
+                })
+                raise
+            ok, resumo = auditoria.resumir_resultado(retorno)
+            auditoria.registrar({
+                **_autor_auditoria(), "tool": __nome,
+                "args": auditoria.resumir_argumentos(kwargs),
+                "ok": ok, "resultado": resumo,
+                "ms": int((time.monotonic() - inicio) * 1000),
+            })
+            return retorno
+
+        auditada._auditada = True
+        tool.fn = auditada
+
+
+_aplicar_auditoria()
+
+
+def _chave_limite() -> str:
+    """Cota por sessão OAuth (HTTP) ou única (stdio)."""
+    if _http_mode:
+        try:
+            sid, _ = _credenciais_sessao()
+            return sid
+        except Exception:
+            return "anonimo"
+    return "local"
+
+
+def _aplicar_limites() -> None:
+    """Envolve TODAS as tools com o limite de uso por usuário (limites.py).
+
+    Fica por fora da auditoria: chamada bloqueada não chega ao SEI, mas a
+    escrita bloqueada é registrada na auditoria como "bloqueado_limite".
+    """
+    import functools
+    from mcp_seipro import auditoria, limites
+
+    tools = getattr(getattr(mcp, "_tool_manager", None), "_tools", None) or {}
+    for nome, tool in tools.items():
+        if getattr(tool.fn, "_limitada", False):
+            continue
+        partes = nome.split("_")
+        escrita = (partes[1] if len(partes) > 1 else "") not in _ANNOT_VERBOS_LEITURA
+        original = tool.fn
+
+        @functools.wraps(original)
+        async def limitada(*args, __nome=nome, __fn=original, __escrita=escrita, **kwargs):
+            bloqueio = limites.registrar(_chave_limite(), __escrita)
+            if bloqueio:
+                if __escrita:
+                    auditoria.registrar({
+                        **_autor_auditoria(), "tool": __nome,
+                        "args": auditoria.resumir_argumentos(kwargs),
+                        "ok": "bloqueado_limite", "resultado": {"motivo": bloqueio},
+                    })
+                return _json({"error": bloqueio, "erro_origem": "limite_de_uso"})
+            return await __fn(*args, **kwargs)
+
+        limitada._limitada = True
+        limitada._auditada = getattr(original, "_auditada", False)
+        tool.fn = limitada
+
+
+_aplicar_limites()
+
+
+_INICIO_SERVIDOR = time.time()
+_STATUS_SEI_CACHE: dict = {}
+
+
+async def _status_sei() -> dict:
+    """Testa o SEI pela rota pública /orgao/listar (sem credencial), com cache de 30 s."""
+    agora = time.monotonic()
+    if _STATUS_SEI_CACHE and agora - _STATUS_SEI_CACHE["em"] < 30:
+        return _STATUS_SEI_CACHE["dados"]
+    url = os.environ.get("SEI_URL", "").rstrip("/")
+    if not url:
+        dados = {"configurado": False}
+    else:
+        import httpx
+        from urllib.parse import urlparse
+
+        inicio = time.monotonic()
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as cli:
+                r = await cli.get(f"{url}/orgao/listar")
+            dados = {"host": urlparse(url).hostname, "acessivel": r.status_code == 200,
+                     "http": r.status_code, "ms": int((time.monotonic() - inicio) * 1000)}
+        except Exception as e:
+            dados = {"host": urlparse(url).hostname, "acessivel": False,
+                     "erro": type(e).__name__, "ms": int((time.monotonic() - inicio) * 1000)}
+    _STATUS_SEI_CACHE.update({"em": agora, "dados": dados})
+    return dados
+
+
+async def _pagina_status() -> dict:
+    """Situação do servidor, sem dados de usuário (página pública)."""
+    from importlib import metadata
+    from mcp_seipro import limites
+
+    try:
+        versao = metadata.version("mcp-seipro")
+    except metadata.PackageNotFoundError:
+        versao = "desconhecida"
+    sessoes = {chave[1] for chave in _cache_clientes if chave[0] == "rest"}
+    return {
+        "servico": "ok",
+        "versao": versao,
+        "no_ar_desde": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(_INICIO_SERVIDOR)),
+        "sessoes_ativas": len(sessoes),
+        "chamadas_ultimos_5_min": limites.chamadas_recentes(),
+        "limites_por_usuario": {
+            "chamadas_por_minuto": limites.limite_chamadas() or "sem limite",
+            "escritas_por_minuto": limites.limite_escritas() or "sem limite",
+        },
+        "sei": await _status_sei(),
+    }
+
+
+
 def main():
     if _http_mode:
         import uvicorn
@@ -4814,9 +6776,16 @@ def main():
         app.routes.insert(3, Route("/login", login_page, methods=["GET"]))
         app.routes.insert(4, Route("/login", login_submit, methods=["POST"]))
 
+        from starlette.responses import JSONResponse
+
+        async def status_page(request):
+            return JSONResponse(await _pagina_status(), headers={"Cache-Control": "no-store"})
+
+        app.routes.insert(5, Route("/status", status_page, methods=["GET"]))
+
         config = uvicorn.Config(
             app,
-            host="0.0.0.0",
+            host=_http_host,
             port=_http_port,
             log_level="info",
         )
