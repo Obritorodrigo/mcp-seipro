@@ -3731,6 +3731,7 @@ async def sei_preparar_envio(
     descricao: str = "",
     nivel_acesso: str = "0",
     data_elaboracao: str = "",
+    hipotese_legal: str = "",
     ctx: Context = None,
 ) -> str:
     """Prepara um LINK DE ENVIO para incluir arquivos (ex.: os PDFs que o usuário anexou na
@@ -3740,7 +3741,10 @@ async def sei_preparar_envio(
       com sei_criar_processo se for o caso)
     - id_serie: tipo do documento externo (use sei_pesquisar_tipos_documento, ex.: "Anexo")
     - descricao: descrição; com vários arquivos, cada documento recebe "descrição - nome do arquivo"
-    - nivel_acesso: 0=público (padrão), 1=restrito, 2=sigiloso
+    - nivel_acesso: publico, restrito ou sigiloso (ou 0, 1, 2); padrão público
+    - hipotese_legal: id ou nome da hipótese (ex.: "Informação Pessoal"), exigida para restrito e
+      sigiloso. Sem ela, ou com nome ambíguo, nenhum link é gerado e a resposta traz
+      `hipoteses_disponiveis` para o usuário escolher. O documento já é criado com esse nível.
     - data_elaboracao: dd/mm/aaaa (padrão: hoje)
 
     Devolve `link` (vale UMA vez, por `validade_minutos`) e dois jeitos de usar:
@@ -3763,14 +3767,19 @@ async def sei_preparar_envio(
             )
         client = _get_client(ctx)
         sid, creds = _credenciais_sessao()
-        if str(nivel_acesso) not in ("0", "1", "2"):
-            return _error("nivel_acesso deve ser 0 (público), 1 (restrito) ou 2 (sigiloso).")
+        nivel = _normalizar_nivel(nivel_acesso) or "0"
+        hipotese = ""
+        if nivel in ("1", "2"):
+            hipotese, escolha = await _resolver_hipotese(client, nivel, hipotese_legal)
+            if escolha:
+                return _json(escolha)
         id_proc = await _resolver_processo(client, processo)
         from mcp_seipro import envios
 
         ident, expira = envios.criar({
             "sid": sid, "sei": creds, "processo": processo, "id_procedimento": id_proc,
-            "id_serie": str(id_serie), "descricao": descricao, "nivel_acesso": str(nivel_acesso),
+            "id_serie": str(id_serie), "descricao": descricao, "nivel_acesso": nivel,
+            "id_hipotese_legal": hipotese,
             "data_elaboracao": data_elaboracao,
             "id_unidade": getattr(client, "_unidade_escolhida", None),
         })
@@ -3779,6 +3788,8 @@ async def sei_preparar_envio(
         return _json({
             "link": link,
             "processo": processo,
+            "nivel_acesso": access_control.ROTULOS.get(nivel, nivel),
+            "id_hipotese_legal": hipotese or None,
             "validade_minutos": envios.minutos_validade(),
             "uso": "uma vez (um envio, com até %d arquivos)" % envios.MAX_ARQUIVOS,
             "comando_upload": f'curl -sS -H "Accept: application/json" '

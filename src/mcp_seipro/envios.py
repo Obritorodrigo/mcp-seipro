@@ -170,6 +170,35 @@ async def _conferir(cliente, item: dict) -> dict:
             "conferencia": "O arquivo guardado no SEI é diferente do enviado."}
 
 
+async def _conferir_nivel(cliente, item: dict, pedido: dict) -> dict:
+    """Confere se o documento ficou com o nível de acesso pedido; se não, tenta corrigir.
+
+    Só para restrito/sigiloso (público é o padrão). Falha na consulta não desfaz o envio.
+    """
+    from mcp_seipro import access_control as ac
+
+    pedido_nivel = str(pedido.get("nivel_acesso") or "0")
+    if pedido_nivel == "0" or not item.get("id_documento"):
+        return {"nivel_acesso": ac.ROTULOS.get(pedido_nivel, pedido_nivel)}
+    consultar = getattr(cliente, "consultar_documento_externo", None)
+    if not consultar:
+        return {"nivel_acesso": None, "aviso_nivel": "Não foi possível conferir o nível de acesso."}
+    ident = str(item["id_documento"])
+    try:
+        nivel, _ = ac.extrair_nivel(await consultar(ident))
+        if nivel != pedido_nivel:
+            await cliente.alterar_documento_externo(
+                id_documento=ident, nivel_acesso=pedido_nivel,
+                id_hipotese_legal=pedido.get("id_hipotese_legal", ""))
+            nivel, _ = ac.extrair_nivel(await consultar(ident))
+        if nivel == pedido_nivel:
+            return {"nivel_acesso": ac.ROTULOS[nivel]}
+        return {"nivel_acesso": ac.ROTULOS.get(nivel or "", "?"),
+                "aviso_nivel": "O documento não ficou com o nível de acesso pedido. Ajuste no SEI."}
+    except Exception as e:
+        return {"nivel_acesso": None, "aviso_nivel": f"Não foi possível conferir o nível: {str(e)[:200]}"}
+
+
 async def enviar(pedido: dict, arquivos: list[tuple[str, bytes]], fabrica_cliente) -> dict:
     """Cria um documento externo por arquivo. fabrica_cliente(creds) -> SEIClient."""
     creds = pedido["sei"]
@@ -190,11 +219,13 @@ async def enviar(pedido: dict, arquivos: list[tuple[str, bytes]], fabrica_client
                     descricao=desc[:250], nivel_acesso=pedido.get("nivel_acesso", "0"),
                     arquivo_bytes=conteudo, nome_arquivo=nome,
                     data_elaboracao=pedido.get("data_elaboracao", ""),
+                    id_hipotese_legal=pedido.get("id_hipotese_legal", ""),
                 )
                 item = {"arquivo": nome, "bytes": len(conteudo), "sha256": _sha256(conteudo),
                         "id_documento": r.get("idDocumento"),
                         "numero_sei": r.get("protocoloDocumentoFormatado")}
                 item.update(await _conferir(cliente, item))
+                item.update(await _conferir_nivel(cliente, item, pedido))
                 criados.append(item)
             except Exception as e:
                 erros.append({"arquivo": nome, "erro": str(e)[:300]})
@@ -260,8 +291,13 @@ def _resposta(request, dados: dict, status: int = 200):
             return ' &#183; <span class="erro">ATEN&#199;&#195;O: diferente do enviado</span>'
         return " &#183; n&#227;o conferido"
 
+    def _nivel(c):
+        if c.get("aviso_nivel"):
+            return f' &#183; <span class="erro">{e(c["aviso_nivel"])}</span>'
+        return f' &#183; acesso: {e(str(c["nivel_acesso"]))}' if c.get("nivel_acesso") else ""
+
     itens = "".join(f'<li class="ok">{e(c["arquivo"])} &#8594; SEI n&#186; <b>{e(str(c["numero_sei"]))}</b>'
-                    f'{_conf(c)}<br><code>sha256 {e(c.get("sha256", ""))}</code></li>'
+                    f'{_conf(c)}{_nivel(c)}<br><code>sha256 {e(c.get("sha256", ""))}</code></li>'
                     for c in dados.get("criados", []))
     itens += "".join(f'<li class="erro">{e(x["arquivo"])}: {e(x["erro"])}</li>' for x in dados.get("erros", []))
     return _html(f"<h1>Arquivos enviados ao processo {e(str(dados.get('processo') or ''))}</h1><ul>{itens}</ul>"
