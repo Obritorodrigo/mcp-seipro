@@ -169,3 +169,53 @@ def test_tool_prepara_link(monkeypatch):
     ident = r["link"].rsplit("/", 1)[1]
     estado, pedido = envios.situacao(ident)
     assert estado == "ok" and pedido["id_procedimento"] == "555" and pedido["id_unidade"] == "110000"
+
+
+class ClienteQueGuarda(ClienteFalso):
+    """Guarda os bytes como o SEI guardaria e devolve no download (opcionalmente alterados)."""
+    guardado: dict = {}
+    corromper = False
+
+    async def criar_documento_externo(self, **kw):
+        r = await super().criar_documento_externo(**kw)
+        ClienteQueGuarda.guardado[r["idDocumento"]] = kw["arquivo_bytes"]
+        return r
+
+    async def baixar_anexo(self, id_documento):
+        dados = ClienteQueGuarda.guardado[id_documento]
+        return dados + b"x" if ClienteQueGuarda.corromper else dados
+
+
+def _app_conferindo():
+    async def _rec(request):
+        return await envios.receber(request, ClienteQueGuarda)
+    return TestClient(Starlette(routes=[Route("/enviar/{ident}", _rec, methods=["POST"])]))
+
+
+def test_confere_por_sha256_que_o_sei_guardou_o_mesmo_arquivo(_ambiente):
+    import hashlib
+    ClienteQueGuarda.guardado, ClienteQueGuarda.corromper = {}, False
+    conteudo = b"%PDF-1.7 bilhete \x00\xff" * 500
+    ident, _ = envios.criar(_pedido())
+    r = _app_conferindo().post(f"/enviar/{ident}", headers={"Accept": "application/json"},
+                               files=[("arquivo", ("bilhete.pdf", conteudo, "application/pdf"))])
+    c = r.json()["criados"][0]
+    assert c["sha256"] == hashlib.sha256(conteudo).hexdigest()
+    assert c["bytes"] == len(conteudo) and c["conferido"] is True
+
+
+def test_aponta_quando_o_sei_guardou_outro_conteudo(_ambiente):
+    ClienteQueGuarda.guardado, ClienteQueGuarda.corromper = {}, True
+    ident, _ = envios.criar(_pedido())
+    r = _app_conferindo().post(f"/enviar/{ident}", headers={"Accept": "text/html"},
+                               files=[("arquivo", ("a.pdf", b"%PDF-1.4 abc", "application/pdf"))])
+    assert "diferente do enviado" in r.text
+    ClienteQueGuarda.corromper = False
+
+
+def test_sem_download_nao_falha_o_envio(_ambiente):
+    ident, _ = envios.criar(_pedido())
+    r = _app().post(f"/enviar/{ident}", headers={"Accept": "application/json"},
+                    files=[("arquivo", ("a.pdf", b"%PDF", "application/pdf"))])
+    c = r.json()["criados"][0]
+    assert r.status_code == 200 and c["conferido"] is None and len(c["sha256"]) == 64

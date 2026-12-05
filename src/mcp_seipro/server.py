@@ -3750,8 +3750,10 @@ async def sei_preparar_envio(
        JSON com o número SEI de cada documento criado.
     2. Sem esse ambiente (ou sem acesso a este domínio), entregar o `link` ao usuário: ele abre
        no navegador e escolhe os arquivos.
-    Cada arquivo vira um documento externo com o login de quem pediu o link. Depois do envio,
-    os números SEI servem para citar os documentos num despacho (sei_gerar_referencia).
+    Cada arquivo vira um documento externo com o login de quem pediu o link. O arquivo vai ao
+    SEI como chegou, sem conversão; depois de criar, o servidor baixa o anexo do SEI e compara o
+    sha256 (`conferido`: true = idêntico ao enviado). Depois do envio, os números SEI servem para
+    citar os documentos num despacho (sei_gerar_referencia).
     """
     try:
         if not _http_mode:
