@@ -6,6 +6,7 @@ import html
 import json
 import logging
 import os
+from urllib.parse import urlsplit
 import re
 import time
 from contextlib import asynccontextmanager
@@ -3794,7 +3795,14 @@ async def sei_preparar_envio(
             "uso": "uma vez (um envio, com até %d arquivos)" % envios.MAX_ARQUIVOS,
             "comando_upload": f'curl -sS -H "Accept: application/json" '
                               f'-F "arquivo=@/caminho/arquivo1.pdf" -F "arquivo=@/caminho/arquivo2.pdf" {link}',
-            "sem_ambiente_de_codigo": "Entregue o link ao usuário para ele escolher os arquivos no navegador.",
+            "como_usar": "Os anexos da conversa ficam no ambiente de código (no Claude, em "
+                         "/mnt/user-data/uploads). Rodar o comando_upload lá envia os arquivos "
+                         "originais direto ao SEI, sem o usuário abrir o link.",
+            "se_a_rede_bloquear": f"Se o comando falhar por bloqueio de rede (403, host not allowed), "
+                                  f"o domínio {urlsplit(base).hostname} precisa estar liberado nas "
+                                  f"configurações de execução de código do Claude (Configurações > "
+                                  f"Recursos > domínios permitidos). Enquanto isso, o link aberto no "
+                                  f"navegador faz o mesmo envio.",
         })
     except Exception as e:
         return _error(str(e))
