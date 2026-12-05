@@ -169,3 +169,130 @@ def test_tool_prepara_link(monkeypatch):
     ident = r["link"].rsplit("/", 1)[1]
     estado, pedido = envios.situacao(ident)
     assert estado == "ok" and pedido["id_procedimento"] == "555" and pedido["id_unidade"] == "110000"
+
+
+class ClienteQueGuarda(ClienteFalso):
+    """Guarda os bytes como o SEI guardaria e devolve no download (opcionalmente alterados)."""
+    guardado: dict = {}
+    corromper = False
+
+    async def criar_documento_externo(self, **kw):
+        r = await super().criar_documento_externo(**kw)
+        ClienteQueGuarda.guardado[r["idDocumento"]] = kw["arquivo_bytes"]
+        return r
+
+    async def baixar_anexo(self, id_documento):
+        dados = ClienteQueGuarda.guardado[id_documento]
+        return dados + b"x" if ClienteQueGuarda.corromper else dados
+
+
+def _app_conferindo():
+    async def _rec(request):
+        return await envios.receber(request, ClienteQueGuarda)
+    return TestClient(Starlette(routes=[Route("/enviar/{ident}", _rec, methods=["POST"])]))
+
+
+def test_confere_por_sha256_que_o_sei_guardou_o_mesmo_arquivo(_ambiente):
+    import hashlib
+    ClienteQueGuarda.guardado, ClienteQueGuarda.corromper = {}, False
+    conteudo = b"%PDF-1.7 bilhete \x00\xff" * 500
+    ident, _ = envios.criar(_pedido())
+    r = _app_conferindo().post(f"/enviar/{ident}", headers={"Accept": "application/json"},
+                               files=[("arquivo", ("bilhete.pdf", conteudo, "application/pdf"))])
+    c = r.json()["criados"][0]
+    assert c["sha256"] == hashlib.sha256(conteudo).hexdigest()
+    assert c["bytes"] == len(conteudo) and c["conferido"] is True
+
+
+def test_aponta_quando_o_sei_guardou_outro_conteudo(_ambiente):
+    ClienteQueGuarda.guardado, ClienteQueGuarda.corromper = {}, True
+    ident, _ = envios.criar(_pedido())
+    r = _app_conferindo().post(f"/enviar/{ident}", headers={"Accept": "text/html"},
+                               files=[("arquivo", ("a.pdf", b"%PDF-1.4 abc", "application/pdf"))])
+    assert "diferente do enviado" in r.text
+    ClienteQueGuarda.corromper = False
+
+
+def test_sem_download_nao_falha_o_envio(_ambiente):
+    ident, _ = envios.criar(_pedido())
+    r = _app().post(f"/enviar/{ident}", headers={"Accept": "application/json"},
+                    files=[("arquivo", ("a.pdf", b"%PDF", "application/pdf"))])
+    c = r.json()["criados"][0]
+    assert r.status_code == 200 and c["conferido"] is None and len(c["sha256"]) == 64
+
+
+class ClienteComNivel(ClienteFalso):
+    """Simula o SEI guardando nível e hipótese; `ignora_hipotese` imita um SEI que não grava na criação."""
+    docs: dict = {}
+    ignora_hipotese = False
+    alteracoes: list = []
+
+    async def criar_documento_externo(self, **kw):
+        r = await super().criar_documento_externo(**kw)
+        nivel = "0" if ClienteComNivel.ignora_hipotese else kw["nivel_acesso"]
+        ClienteComNivel.docs[r["idDocumento"]] = {"nivelAcesso": nivel, "idHipoteseLegal": kw["id_hipotese_legal"]}
+        return r
+
+    async def consultar_documento_externo(self, id_documento):
+        return ClienteComNivel.docs[id_documento]
+
+    async def alterar_documento_externo(self, id_documento, nivel_acesso="", id_hipotese_legal="", **kw):
+        ClienteComNivel.alteracoes.append((id_documento, nivel_acesso, id_hipotese_legal))
+        ClienteComNivel.docs[id_documento] = {"nivelAcesso": nivel_acesso, "idHipoteseLegal": id_hipotese_legal}
+
+
+def _app_nivel():
+    async def _rec(request):
+        return await envios.receber(request, ClienteComNivel)
+    return TestClient(Starlette(routes=[Route("/enviar/{ident}", _rec, methods=["POST"])]))
+
+
+def test_restrito_ja_nasce_com_hipotese(_ambiente):
+    ClienteComNivel.docs, ClienteComNivel.alteracoes, ClienteComNivel.ignora_hipotese = {}, [], False
+    ident, _ = envios.criar(_pedido(nivel_acesso="1", id_hipotese_legal="34"))
+    r = _app_nivel().post(f"/enviar/{ident}", headers={"Accept": "application/json"},
+                          files=[("arquivo", ("bilhete.pdf", b"%PDF-1.4 x", "application/pdf"))])
+    c = r.json()["criados"][0]
+    assert ClienteFalso.criados[0]["nivel_acesso"] == "1"
+    assert ClienteFalso.criados[0]["id_hipotese_legal"] == "34"
+    assert c["nivel_acesso"] == "Restrito" and "aviso_nivel" not in c
+    assert ClienteComNivel.alteracoes == []
+
+
+def test_se_o_sei_nao_gravar_o_nivel_corrige_depois(_ambiente):
+    ClienteComNivel.docs, ClienteComNivel.alteracoes, ClienteComNivel.ignora_hipotese = {}, [], True
+    ident, _ = envios.criar(_pedido(nivel_acesso="1", id_hipotese_legal="34"))
+    r = _app_nivel().post(f"/enviar/{ident}", headers={"Accept": "application/json"},
+                          files=[("arquivo", ("bilhete.pdf", b"%PDF", "application/pdf"))])
+    c = r.json()["criados"][0]
+    assert ClienteComNivel.alteracoes == [("1001", "1", "34")]
+    assert c["nivel_acesso"] == "Restrito"
+    ClienteComNivel.ignora_hipotese = False
+
+
+def test_tool_restrito_sem_hipotese_nao_gera_link(monkeypatch):
+    import mcp_seipro.server as srv
+
+    class Cli:
+        _unidade_escolhida = "110000"
+
+        async def pesquisar_hipoteses_legais(self, limit=300, nivel_acesso=""):
+            return {"hipoteses": [{"id": 34, "nome": "Informação Pessoal", "baselegal": "Art. 31 da Lei 12.527/2011"},
+                                  {"id": 9, "nome": "Controle Interno", "baselegal": "Art. 26 Lei 10.180"}]}
+
+    async def resolver(client, ref):
+        return "555"
+
+    monkeypatch.setattr(srv, "_http_mode", True)
+    monkeypatch.setattr(srv, "_get_client", lambda ctx: Cli())
+    monkeypatch.setattr(srv, "_credenciais_sessao", lambda: ("sid-1", dict(CREDS)))
+    monkeypatch.setattr(srv, "_resolver_processo", resolver)
+    monkeypatch.setenv("BASE_URL", "https://mcp.exemplo.com.br")
+    fn = srv.mcp._tool_manager._tools["sei_preparar_envio"].fn
+    r = json.loads(asyncio.run(fn(processo="00000.000001/2026-01", id_serie="12", nivel_acesso="restrito")))
+    assert "link" not in r and r["hipoteses_disponiveis"]
+    r = json.loads(asyncio.run(fn(processo="00000.000001/2026-01", id_serie="12",
+                                  nivel_acesso="restrito", hipotese_legal="informacao pessoal")))
+    assert r["nivel_acesso"] == "Restrito" and r["id_hipotese_legal"] == "34"
+    _, pedido = envios.situacao(r["link"].rsplit("/", 1)[1])
+    assert pedido["nivel_acesso"] == "1" and pedido["id_hipotese_legal"] == "34"

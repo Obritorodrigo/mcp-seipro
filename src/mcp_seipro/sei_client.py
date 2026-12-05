@@ -2301,6 +2301,7 @@ class SEIClient:
         arquivo_bytes: bytes = b"",
         nome_arquivo: str = "",
         data_elaboracao: str = "",
+        id_hipotese_legal: str = "",
     ) -> dict:
         """Cria documento externo com upload de arquivo em um processo SEI.
 
@@ -2321,7 +2322,7 @@ class SEIClient:
                 "descricao": descricao,
                 "dataElaboracao": data_elaboracao or datetime.now().strftime("%d/%m/%Y"),
                 "nivelAcesso": nivel_acesso,
-                "idHipoteseLegal": "",
+                "idHipoteseLegal": id_hipotese_legal,
                 "grauSigilo": "",
                 "idUnidadeGeradoraProtocolo": id_unidade,
                 "assuntos": "",
