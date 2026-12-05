@@ -64,6 +64,7 @@ from mcp.server.auth.provider import (
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
+from . import bloqueios
 from .seguranca import validar_url_sei
 
 _BASE_URL = os.environ.get("BASE_URL", "http://localhost:8000")
@@ -136,7 +137,16 @@ def _abrir_token(token: str) -> dict | None:
         return None
     if payload.get("sid") in _sessoes_revogadas:
         return None
+    if _bloqueado(payload):
+        return None
     return payload
+
+
+def _bloqueado(payload: dict) -> bool:
+    """Usuário na lista de bloqueio compartilhada com os conectores do FIPLAN e do SGP2RR
+    (bloqueios.py). Vale para access e refresh: o bloqueio derruba a conexão no próximo uso."""
+    sei = payload.get("sei") or {}
+    return bloqueios.bloqueado(sei.get("sei_usuario"), payload.get("sub"))
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +425,10 @@ _HEADERS_PAGINA = {
 }
 
 
+BLOQUEADO_MSG = ("O acesso a este conector foi bloqueado pelo administrador. "
+                 "Procure o responsável pelo conector.")
+
+
 def _e(valor) -> str:
     return html.escape(str(valor or ""), quote=True)
 
@@ -553,6 +567,10 @@ async def login_submit(request: Request):
         "sei_orgao": str(form.get("sei_orgao", "0")).strip() or "0",
         "sei_verify_ssl": verify_ssl,
     }
+
+    if bloqueios.bloqueado(sei_creds["sei_usuario"]):
+        _auth_codes.pop(f"pending:{session_id}", None)
+        return _pagina_erro(BLOQUEADO_MSG, 403)
 
     erro = await validar_url_sei(sei_creds["sei_url"])
     if erro:
