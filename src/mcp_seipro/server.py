@@ -281,7 +281,10 @@ mcp = FastMCP(
         "Compatibilidade: SEI 4.0.x→mod-wssei 2.0.x | SEI 4.1.1→2.2.0 | SEI 5.0.x→3.0.x. "
         "Se um endpoint falhar com erro inesperado (404, método não encontrado), "
         "use sei_versao para verificar a versão e informe ao usuário qual versão "
-        "do SEI/mod-wssei é necessária. Pergunte a versão do SEI ao usuário caso precise."
+        "do SEI/mod-wssei é necessária. Pergunte a versão do SEI ao usuário caso precise. "
+        "sei_admin_bloquear / sei_admin_desbloquear (só administradores): chame primeiro sem "
+        "confirmar, mostre a prévia ao usuário e só repita com confirmar=true depois da "
+        "confirmação explícita dele."
     ),
     lifespan=lifespan,
 )
@@ -6306,6 +6309,71 @@ async def sei_alterar_anotacao_bloco_assinatura(
 
 
 # ---------------------------------------------------------------------------
+# Administração: bloqueio de usuários (lista compartilhada com FIPLAN RR e SGP2RR)
+# ---------------------------------------------------------------------------
+from mcp.types import ToolAnnotations as _ToolAnnotations  # noqa: E402
+
+_ANNOT_ADMIN_LEITURA = _ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+_ANNOT_ADMIN_ESCRITA = _ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+                                        idempotentHint=True, openWorldHint=False)
+
+
+def _admin_atual() -> str:
+    """Login do SEI de quem chama, se for administrador (modo HTTP)."""
+    from mcp_seipro import admin_bloqueios as adm
+
+    if not _http_mode:
+        raise adm.AdminErro("O bloqueio de usuários só existe no conector online (OAuth).")
+    _, creds = _credenciais_sessao()
+    usuario = creds.get("sei_usuario") or ""
+    if not adm.eh_admin(usuario):
+        raise adm.AdminErro(f"Restrito a administradores do conector ({adm.arquivo_admins()}).")
+    return usuario
+
+
+@mcp.tool(annotations=_ANNOT_ADMIN_LEITURA)
+async def sei_admin_bloqueios() -> str:
+    """ADMINISTRAÇÃO (só administradores): LISTA DE BLOQUEIO de usuários (compartilhada com os
+    conectores do FIPLAN e do SGP2RR), com quem bloqueou, quando e o motivo, e os usuários que já
+    fizeram ações de escrita pelo conector (auditoria)."""
+    from mcp_seipro import admin_bloqueios as adm
+
+    try:
+        _admin_atual()
+        return _json(adm.situacao())
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool(annotations=_ANNOT_ADMIN_ESCRITA)
+async def sei_admin_bloquear(usuario: str, motivo: str = "", confirmar: bool = False) -> str:
+    """ADMINISTRAÇÃO (só administradores): BLOQUEIA um usuário (login do SEI ou CPF) em TODOS os
+    conectores que usam a lista compartilhada (SEI, FIPLAN, SGP2RR). A conexão dele cai no próximo
+    pedido e a tela de login recusa nova conexão. Não mexe no cadastro da pessoa no SEI.
+    Sem confirmar=true só mostra o que será feito: mostre ao usuário e só repita com confirmar=true
+    depois da confirmação explícita dele."""
+    from mcp_seipro import admin_bloqueios as adm
+
+    try:
+        return _json(adm.bloquear(_admin_atual(), usuario, motivo, confirmar))
+    except Exception as e:
+        return _error(str(e))
+
+
+@mcp.tool(annotations=_ANNOT_ADMIN_ESCRITA)
+async def sei_admin_desbloquear(usuario: str, confirmar: bool = False) -> str:
+    """ADMINISTRAÇÃO (só administradores): retira um usuário da lista de bloqueio (vale para todos os
+    conectores). A pessoa precisa conectar de novo. Sem confirmar=true só mostra o que será feito."""
+    from mcp_seipro import admin_bloqueios as adm
+
+    try:
+        _admin_atual()
+        return _json(adm.desbloquear(usuario, confirmar))
+    except Exception as e:
+        return _error(str(e))
+
+
+# ---------------------------------------------------------------------------
 # Tool annotations (hints MCP) — ajudam o CLIENTE a decidir sobre auto-aprovação.
 # A confirmação "No approval received" é gate do cliente (ex.: Claude.ai), NÃO do
 # código nem do SEI; o servidor não tem flag de "requires confirmation" — só pode
@@ -6330,6 +6398,9 @@ _ANNOT_VERBOS_IDEMPOTENTES = {"alterar", "editar"}  # reaplicar o mesmo conteúd
 
 # Título legível de cada tool (campo `title` do MCP, exigido pelo diretório).
 _TITULOS_TOOLS = {
+    "sei_admin_bloqueios": "Administração: lista de bloqueio de usuários",
+    "sei_admin_bloquear": "Administração: bloquear usuário",
+    "sei_admin_desbloquear": "Administração: desbloquear usuário",
     "sei_listar_unidades": "Listar unidades do usuário",
     "sei_trocar_unidade": "Trocar unidade ativa",
     "sei_pesquisar_unidades": "Pesquisar unidades",

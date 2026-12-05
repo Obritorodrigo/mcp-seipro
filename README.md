@@ -525,7 +525,8 @@ Variáveis de segurança recomendadas:
 |----------|--------|----------|
 | `SEI_ALLOWED_HOSTS` | vazio (qualquer host público) | Hosts do SEI aceitos no login, separados por vírgula: exato (`sei.orgao.gov.br`), sufixo (`*.gov.br`) ou curinga de um rótulo (`sei.*.gov.br`). Fecha SSRF e DNS rebinding — **defina em produção** |
 | `OAUTH_ALLOWED_REDIRECT_HOSTS` | `claude.ai,claude.com` | Hosts https aceitos como `redirect_uri` de clientes OAuth. Loopback (`localhost`) é sempre aceito. `*` libera qualquer https |
-| `MCP_BLOQUEIOS` | `~/mcp-compartilhado/bloqueados.json` | Lista de bloqueio de usuários compartilhada com os conectores do FIPLAN RR e do SGP2RR (quem bloqueia são os administradores deles). Login ou CPF da lista: tokens recusados e login negado. Sem o arquivo, ninguém é bloqueado |
+| `MCP_BLOQUEIOS` | `~/mcp-compartilhado/bloqueados.json` | Lista de bloqueio de usuários compartilhada com os conectores do FIPLAN RR e do SGP2RR. Login ou CPF da lista: tokens recusados e login negado. Sem o arquivo, ninguém é bloqueado |
+| `SEI_ADMINS` | `admins.txt` na pasta de `SEI_AUDITORIA_LOG` | Logins do SEI (um por linha) que podem usar `sei_admin_bloqueios`, `sei_admin_bloquear` e `sei_admin_desbloquear`. Sem o arquivo, ninguém é administrador |
 | `SEI_SECRET_HOSTS` | host de `SEI_URL` | Hosts que podem receber `SEI_EXTRA_HEADERS` / `SEI_CF_CLEARANCE`. Para outros hosts esses segredos não são enviados |
 | `OAUTH_ACCESS_TTL` / `OAUTH_REFRESH_TTL` / `OAUTH_SESSION_MAX` | 1 h / 14 d / 30 d | Validade do access token, do refresh token (rotativo) e teto absoluto da sessão, em segundos |
 
